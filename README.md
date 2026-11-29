@@ -20,7 +20,8 @@
 [🏗️ 系统架构](#-系统工程架构) •
 [🚀 快速上手](#-快速上手) •
 [❓ 常见问题](#-常见问题-faq) •
-[⚖️ 免责声明](#-免责声明-disclaimer)
+[⚖️ 免责声明](#-免责声明-disclaimer) •
+[⭐ Star 趋势](#-star-history)
 
 </div>
 
@@ -220,8 +221,28 @@ python campus_run.py --pace 6.0 --km 2.05 --cps 2 --auto-start --auto-finish
 | `--auto-finish` | `flag` | 开启 | 达标后自动长按结束按钮并确认保存，全程无需人工值守 |
 | `--vm-index` | `int` | `0` | 指定 MuMu 多开实例编号（也可通过环境变量 `MUMU_VM_INDEX` 配置）。新建 Android 12 多开实例时通常为 `1` |
 | `--start-lat` / `--start-lon` | `float` | 示例坐标 | 起始点 WGS-84 纬/经度（也可通过 `LEPAO_START_LAT` / `LEPAO_START_LON` 环境变量指定） |
+| `--track-file` | `path` | 无 | 自定义 6 点标准操场跑道 JSON 文件路径（支持任意输入顺序与顺/逆时针，自动归一化主轴方向；巡航和 `--cps 0` 自由跑将全程贴合椭圆） |
+| `--track-coord` | `str` | `gcj02` | `--track-file` 坐标文件的坐标系（`gcj02` / `wgs84` / `bd09`，若 JSON 内指定 `coord_system` 则优先采用） |
 | `--check` | `flag` | 关闭 | 仅执行启动前环境与设备特征自检（Android 版本、App 版本、ROOT、Mock 定位、传感器、设备指纹），不启动跑步 |
 | `--skip-check` | `flag` | 关闭 | 跳过启动前自检直接运行 |
+
+#### 自定义 6 点操场跑道示例（`track.json`）：
+无需严格记忆 6 个点的顺/逆时针起点，系统会自动根据操场长轴几何特征归一化排布，杜绝“正南北操场跑成西北—东南向椭圆”：
+```json
+{
+  "coord_system": "gcj02",
+  "points": [
+    [31.638375, 118.901398],
+    [31.637982, 118.901982],
+    [31.637124, 118.901982],
+    [31.636731, 118.901398],
+    [31.637124, 118.900813],
+    [31.637982, 118.900813]
+  ]
+}
+```
+* **纯操场椭圆自由跑（不跑方格探测）**：`python campus_run.py --track-file track.json --cps 0 --km 2.05 --auto-start --auto-finish`（或使用 `python run_freerun_2km.py --track-file track.json`）
+* **定向打卡 + 操场椭圆巡航**：`python campus_run.py --track-file track.json --cps 2 --km 2.05 --auto-start --auto-finish`
 
 ### 4. 极速离线仿真（无须模拟器）
 本项目内置了完备的离线闭环仿真测试套件，使用虚拟时钟和假 App 接口验证算法：
@@ -272,6 +293,14 @@ python campus_run_sim.py
 2. **使用了 `addTestProvider` / 系统 Mock Location**：通过测试定位接口下发的坐标会携带 `mock`（`isFromMockProvider=true`）标志，即使速度字段正常也会在 2~3 分钟内被判定异常。请关闭所有第三方模拟定位，仅使用 MuMu 原生网关定位；
 3. **Android 15 环境 / ROOT / 设备指纹异常**：建议统一使用 **MuMu Android 12 + 官方 `v4.3.1` + 关闭 ROOT**，并在 MuMu 设备设置中选择常见真机型号（如 Samsung SM-S9080 等）与随机 IMEI。运行 `python campus_run.py --check` 即可在起跑前一键排查上述全部项。
 
+### Q3：设定 6 点操场轨迹后，为什么曾出现「正南北椭圆歪成西北—东南向」或「开跑先跑方格和斜线」？
+
+这两个问题已在最新版本彻底修复：
+1. **椭圆朝向歪斜**：旧版 `StadiumBand` 依赖数组下标固定为「北顶点 → 东北 → 东南 → 南顶点 → 西南 → 西北」，只要起手点错了一位或逆时针输入，中轴就会歪斜 38°～45°。新版已内置 `normalize_stadium_anchors()` 几何主轴自动归一化，**无论 6 个点按何种顺序/顺逆时针输入，都会自动还原真实的操场朝向**（若经纬度填反也会直接报错提示）。
+2. **开跑先跑方格和斜线**：
+   * 若需要**全程贴合 6 点操场椭圆**（不找校园随机打卡点），请使用 `--track-file track.json --cps 0` 或 `run_freerun_2km.py --track-file track.json`（定向打卡模式 `--cps 2` 因需探测随机点方位，找点前会做 20m 正交探测）；
+   * 新版已移除 `campus_run.py` 中硬编码的校区经纬度围栏（适配所有高校），并在开跑前新增 GPS 归位等待，消除从 MuMu 旧缓存坐标飞线回跑道的首段大斜线。
+
 ---
 
 ## 🤝 鸣谢与社区认可
@@ -291,4 +320,18 @@ python campus_run_sim.py
 
 <div align="center">
   <b>如果本项目对你的自动化与算法学习有所启发，欢迎点一个 ⭐ Star 支持一下！</b>
+</div>
+
+---
+
+## ⭐ Star History
+
+<div align="center">
+  <a href="https://www.star-history.com/#wmuj/budao-lepao&Date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=wmuj/budao-lepao&type=Date&theme=dark" />
+      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=wmuj/budao-lepao&type=Date" />
+      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=wmuj/budao-lepao&type=Date" />
+    </picture>
+  </a>
 </div>

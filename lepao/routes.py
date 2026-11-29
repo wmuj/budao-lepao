@@ -8,17 +8,132 @@ import time
 import uuid
 from pathlib import Path
 
-from .geo import haversine, meters_per_degree
+from .geo import bd09_to_wgs84, gcj02_to_wgs84, haversine, meters_per_degree
 from .track import Track
 
 
+def normalize_stadium_anchors(anchors):
+    """将任意顺序输入的 6 个操场控制点归一化为严格顺时针标准序：
+    [0: 北/长轴一端顶点, 1: 右上切点(NE), 2: 右下切点(SE),
+     3: 南/长轴另一端顶点, 4: 左下切点(SW), 5: 左上切点(NW)]。
+
+    对任意标准操场 (直道 L > 0, 弯道半径 R > 0)，恒有
+    (L + 2R)^2 - (L^2 + (2R)^2) = 4LR > 0，
+    因此两弯道顶点必然是 6 个点中欧氏距离最远的唯一点对。
+    """
+    if len(anchors) != 6:
+        raise ValueError("跑道环带需要六个控制点")
+    pts = [(float(p[0]), float(p[1])) for p in anchors]
+    for lat, lon in pts:
+        if not (math.isfinite(lat) and math.isfinite(lon)):
+            raise ValueError("跑道控制点包含非法坐标值")
+        if lat > 60.0 and -60.0 <= lon <= 60.0:
+            raise ValueError(
+                f"检测到经纬度顺序可能填反 ({lat}, {lon})：应为 [纬度, 经度]（中国区纬度通常 18~54，经度 73~135）"
+            )
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            raise ValueError(f"跑道控制点超出有效经纬度范围: ({lat}, {lon})")
+
+    lat0 = sum(p[0] for p in pts) / 6.0
+    lon0 = sum(p[1] for p in pts) / 6.0
+    mlat, mlon = meters_per_degree(lat0)
+    xy = [((lon - lon0) * mlon, (lat - lat0) * mlat) for lat, lon in pts]
+
+    best_pair = None
+    best_dist = -1.0
+    for i in range(6):
+        for j in range(i + 1, 6):
+            d = math.dist(xy[i], xy[j])
+            if d > best_dist:
+                best_dist = d
+                best_pair = (i, j)
+    if best_pair is None or best_dist < 10.0:
+        raise ValueError("操场控制点间距过小，无法识别长轴")
+
+    i_a, i_b = best_pair
+    if xy[i_a][1] > xy[i_b][1] + 1e-6 or (abs(xy[i_a][1] - xy[i_b][1]) <= 1e-6 and xy[i_a][0] >= xy[i_b][0]):
+        i_north, i_south = i_a, i_b
+    else:
+        i_north, i_south = i_b, i_a
+
+    p_n, p_s = xy[i_north], xy[i_south]
+    axis_len = math.dist(p_n, p_s)
+    up = ((p_n[0] - p_s[0]) / axis_len, (p_n[1] - p_s[1]) / axis_len)
+    right = (up[1], -up[0])
+    mid = ((p_n[0] + p_s[0]) / 2.0, (p_n[1] + p_s[1]) / 2.0)
+
+    others = [k for k in range(6) if k not in (i_north, i_south)]
+    scored = []
+    for k in others:
+        dx, dy = xy[k][0] - mid[0], xy[k][1] - mid[1]
+        proj_r = dx * right[0] + dy * right[1]
+        proj_u = dx * up[0] + dy * up[1]
+        scored.append((proj_r, proj_u, k))
+
+    scored.sort(key=lambda item: item[0])
+    left_side = sorted(scored[:2], key=lambda item: item[1])
+    right_side = sorted(scored[2:], key=lambda item: item[1])
+
+    if left_side[1][0] >= 0 or right_side[0][0] <= 0:
+        raise ValueError("六个控制点未能分布在跑道主轴两侧，请核对坐标是否构成闭合操场")
+
+    order = [
+        i_north,
+        right_side[1][2],
+        right_side[0][2],
+        i_south,
+        left_side[0][2],
+        left_side[1][2],
+    ]
+    return [pts[k] for k in order]
+
+
+def convert_anchors_to_wgs84(anchors, coord_system="gcj02"):
+    """将给定坐标系的 6 点列表统一校验、转换至 WGS-84 并自动归一化点序。"""
+    kind = str(coord_system or "gcj02").strip().lower()
+    if kind not in ("wgs84", "gcj02", "bd09"):
+        raise ValueError(f"不支持的坐标系：{coord_system}（可选 wgs84 / gcj02 / bd09）")
+    raw_norm = normalize_stadium_anchors(anchors)
+    if kind == "wgs84":
+        return raw_norm
+    converted = []
+    for lat, lon in raw_norm:
+        if kind == "gcj02":
+            wlon, wlat = gcj02_to_wgs84(lon, lat)
+        else:
+            wlon, wlat = bd09_to_wgs84(lon, lat)
+        converted.append((wlat, wlon))
+    return normalize_stadium_anchors(converted)
+
+
+def load_stadium_anchors(path, coord_system="gcj02"):
+    """从 JSON 文件读取 6 点操场坐标，返回归一化后的 WGS-84 控制点列表。
+
+    支持两种 JSON 格式：
+      1) [[lat, lon], ...] 共 6 个点
+      2) {"coord_system": "gcj02", "points": [[lat, lon], ...]}
+    """
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        pts = data.get("points") or data.get("anchors")
+        coord_system = data.get("coord_system") or coord_system
+    else:
+        pts = data
+    if not isinstance(pts, list):
+        raise ValueError("跑道坐标文件格式错误：需要包含 6 个 [纬度, 经度] 坐标点")
+    return convert_anchors_to_wgs84(pts, coord_system=coord_system)
+
+
 class StadiumBand:
-    def __init__(self, anchors, inner_offset=-2.0, outer_offset=0.75):
+    def __init__(self, anchors, inner_offset=-2.0, outer_offset=0.75, auto_normalize=True):
         if len(anchors) != 6:
             raise ValueError("跑道环带需要六个控制点")
-        self.origin = tuple(sum(p[i] for p in anchors) / 6 for i in (0, 1))
+        if auto_normalize:
+            anchors = normalize_stadium_anchors(anchors)
+        self.anchors = [(float(p[0]), float(p[1])) for p in anchors]
+        self.origin = tuple(sum(p[i] for p in self.anchors) / 6 for i in (0, 1))
         self.scale = meters_per_degree(self.origin[0])
-        p = [self.xy(v) for v in anchors]
+        p = [self.xy(v) for v in self.anchors]
         self.north = tuple((p[1][i] + p[5][i]) / 2 for i in (0, 1))
         self.south = tuple((p[2][i] + p[4][i]) / 2 for i in (0, 1))
         self.straight = math.dist(self.north, self.south)
@@ -26,6 +141,7 @@ class StadiumBand:
             raise ValueError("跑道中心轴无效")
         self.up = tuple((self.north[i] - self.south[i]) / self.straight for i in (0, 1))
         self.right = (self.up[1], -self.up[0])
+        self.axis_bearing_deg = math.degrees(math.atan2(self.up[0], self.up[1])) % 360.0
         self.radius = min(math.dist(p[1], p[5]) / 2, math.dist(p[2], p[4]) / 2,
                           sum((p[0][i] - self.north[i]) * self.up[i] for i in (0, 1)),
                           sum((self.south[i] - p[3][i]) * self.up[i] for i in (0, 1)))

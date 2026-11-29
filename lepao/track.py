@@ -4,14 +4,17 @@ import math
 from .geo import haversine, meters_per_degree
 
 
-def stadium_waypoints(anchors, margin_m=0.0, arc_segments=64, straight_segments=48):
-    """Six ordered anchors -> two tangent semicircles and two straight sides.
+def stadium_waypoints(anchors, margin_m=0.0, arc_segments=64, straight_segments=48, auto_normalize=True):
+    """Six anchors -> two tangent semicircles and two straight sides.
 
-    Order: north tip, NE tangent, SE tangent, south tip, SW tangent, NW tangent.
+    Supports arbitrary anchor input order when auto_normalize=True (default).
     A positive margin expands the radius for a separate outer boundary.
     """
     if len(anchors) != 6 or arc_segments < 4 or straight_segments < 1:
         raise ValueError("操场环形路线需要按顺序填写六个控制点")
+    if auto_normalize:
+        from .routes import normalize_stadium_anchors
+        anchors = normalize_stadium_anchors(anchors)
     lat0 = sum(p[0] for p in anchors) / 6
     lon0 = sum(p[1] for p in anchors) / 6
     mlat, mlon = meters_per_degree(lat0)

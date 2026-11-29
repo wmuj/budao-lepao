@@ -29,12 +29,21 @@ import sys
 import threading
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "assistant"))
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "assistant", "src"))
+_ROOT = os.path.dirname(os.path.abspath(__file__))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+for _extra in (os.path.join(_ROOT, "assistant"), os.path.join(_ROOT, "assistant", "src")):
+    if _extra not in sys.path:
+        sys.path.append(_extra)
 
-from lepao.geo import offset_meters                      # noqa: E402
+from lepao.geo import haversine, offset_meters           # noqa: E402
 from lepao.mumu import MuMuLocationClient, discover_mumu # noqa: E402
+from lepao.routes import (                               # noqa: E402
+    PreparedRoute,
+    StadiumBand,
+    load_stadium_anchors,
+    make_plan,
+)
 from lepao.sensors import StepFeeder, cadence_for_speed  # noqa: E402
 
 from campus_state import RunState, read_run_xml          # noqa: E402
@@ -103,7 +112,7 @@ class CampusRunner:
                  log=lambda s: print(s, flush=True), watcher: bool = True, source: str = "screen",
                  auto_start: bool = False, auto_finish: bool = False,
                  start_lat: float | None = None, start_lon: float | None = None,
-                 adb_serial: str | None = None):
+                 adb_serial: str | None = None, track_anchors_wgs84=None):
         self.c = client
         self.log = log
         self.target_pace_s = max(PACE_MIN_S + 30, min(PACE_MAX_S - 30, pace_min_km * 60.0))
@@ -120,10 +129,24 @@ class CampusRunner:
             serial=adb_serial,
         ) if source == "screen" else None
 
-        # 默认校园田径场起点 (支持参数传入或环境变量，默认提供示例坐标)
-        def_lat = start_lat if start_lat is not None else float(os.environ.get("LEPAO_START_LAT", "31.638994"))
-        def_lon = start_lon if start_lon is not None else float(os.environ.get("LEPAO_START_LON", "118.896724"))
-        self.default_start = (def_lat, def_lon)
+        # 可选：6 点标准操场跑道环带（自动归一化点序，巡航与自由跑平滑贴合椭圆）
+        self.band = None
+        self.track_plan = None
+        self.track_route = None
+        self.track_dist = 0.0
+        if track_anchors_wgs84 is not None:
+            self.band = StadiumBand(track_anchors_wgs84)
+            laps = max(2.0, math.ceil((target_km * 1000.0 + 800.0) / self.band.perimeter))
+            self.track_plan = make_plan(self.band, laps=laps)
+            self.track_route = PreparedRoute(self.band, self.track_plan)
+            self.default_start = self.track_route.position_at(0)
+            self.log("已加载 6 点操场跑道：单圈 %.1f m，主轴方位 %.1f°（自动归一化点序）" % (
+                self.band.perimeter, self.band.axis_bearing_deg))
+        else:
+            # 默认校园田径场起点 (支持参数传入或环境变量，默认提供示例坐标)
+            def_lat = start_lat if start_lat is not None else float(os.environ.get("LEPAO_START_LAT", "31.638994"))
+            def_lon = start_lon if start_lon is not None else float(os.environ.get("LEPAO_START_LON", "118.896724"))
+            self.default_start = (def_lat, def_lon)
         already_in_run = False
         if source == "screen":
             try:
@@ -238,9 +261,86 @@ class CampusRunner:
         self.log("探测方位：%.1f° (ΔN=%.1fm, ΔE=%.1fm)" % (b, d1 - d0, d2 - d1))
         return b
 
+    def _settle_start_gps(self, target, timeout: float = 6.0, tol_m: float = 15.0) -> bool:
+        """起跑前反复下发起点并等待 GPS 归位，避免从 MuMu 旧缓存坐标拉出首段大斜线。"""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while time.monotonic() < deadline:
+            self.c.set_wgs84(*target)
+            try:
+                fix = self.c.gps_status().get("location")
+                if fix and haversine(fix[0], fix[1], target[0], target[1]) <= tol_m:
+                    self.lat, self.lon = target
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.8)
+        self.c.set_wgs84(*target)
+        self.lat, self.lon = target
+        return False
+
+    def _nearest_track_dist(self, lat: float, lon: float) -> float:
+        """在当前跑道一圈范围内寻找距离 (lat, lon) 最近的里程位置，实现平滑切回跑道。"""
+        lap = self.track_route.lap_length_m
+        base_lap = math.floor(self.track_dist / lap) * lap
+        samples = max(36, int(lap / 3.0))
+        best_d = self.track_dist
+        best_err = float("inf")
+        for i in range(samples):
+            d = min(self.track_route.total_distance_m - 1.0, base_lap + lap * (i / samples))
+            p = self.track_route.position_at(d)
+            err = haversine(lat, lon, p[0], p[1])
+            if err < best_err:
+                best_err = err
+                best_d = d
+        return best_d
+
+    def move_along_track(self, meters: float, control: bool = True):
+        """沿已加载的 6 点标准操场跑道平滑推进指定距离（逆时针椭圆闭环）。"""
+        rem = max(0.0, meters)
+        next_ctrl = 0.0
+        while rem > 1e-3:
+            now = time.monotonic()
+            dt = now - self.last
+            self.last = now
+            if dt > 0:
+                step_m = min(rem, self.v * min(dt, 2.0))
+                self.track_dist += step_m
+                if self.track_dist >= self.track_route.total_distance_m - 1.0:
+                    self.track_dist %= self.track_route.lap_length_m
+                self.lat, self.lon = self.track_route.position_at(self.track_dist)
+                self.bearing = self.track_route.bearing_at(self.track_dist)
+                self.c.set_wgs84(self.lat, self.lon)
+                rem -= step_m
+            if control and now >= next_ctrl:
+                st = self.state()
+                if st is not None:
+                    self.update_speed(st)
+                next_ctrl = now + 2.0
+            if rem <= 1e-3:
+                break
+            time.sleep(max(0.01, min(0.2, rem / max(self.v, 0.5))))
+
     def cruise(self, meters: float):
-        if not (31.6358 <= self.lat <= 31.6412 and 118.8940 <= self.lon <= 118.9005):
-            # 如果当前在校区外，直接朝校园田径场中心方向行进
+        if self.track_route is not None:
+            on_track = self.track_route.position_at(self.track_dist)
+            off_m = haversine(self.lat, self.lon, on_track[0], on_track[1])
+            if off_m > 12.0:
+                self.track_dist = self._nearest_track_dist(self.lat, self.lon)
+                rejoin = self.track_route.position_at(self.track_dist)
+                d_rejoin = haversine(self.lat, self.lon, rejoin[0], rejoin[1])
+                if d_rejoin > 1.0:
+                    dlat = (rejoin[0] - self.lat) * 111320.0
+                    dlon = (rejoin[1] - self.lon) * 111320.0 * math.cos(math.radians(self.lat))
+                    b = math.degrees(math.atan2(dlon, dlat)) % 360.0
+                    approach = min(meters, d_rejoin)
+                    self.move_meters(approach, b)
+                    meters -= approach
+            if meters > 0:
+                self.move_along_track(meters)
+            return
+
+        if haversine(self.lat, self.lon, *self.default_start) > 450.0:
+            # 如果当前偏离起点过远（>450m），自动朝起点中心方向折返，适配任意高校
             dlat = (self.default_start[0] - self.lat) * 111320.0
             dlon = (self.default_start[1] - self.lon) * 111320.0 * math.cos(math.radians(self.lat))
             self.cruise_heading = math.degrees(math.atan2(dlon, dlat)) % 360.0
@@ -517,6 +617,7 @@ class CampusRunner:
             if not entered:
                 raise RuntimeError("点击后未能进入 MapRunActivity 跑步页")
             time.sleep(1.5)
+            self._settle_start_gps(self.default_start, timeout=6.0)
             if self.reader is not None:
                 img = self.reader.shot()
                 dlg = " ".join(self.reader._ocr_crop(img, (350, 1240, 750, 1450)))
@@ -840,11 +941,15 @@ def main():
     ap.add_argument("--auto-finish", action="store_true", help="达标后自动长按结束并保存")
     ap.add_argument("--start-lat", type=float, default=None, help="起始点纬度（WGS-84，默认读环境变量 LEPAO_START_LAT 或内置示例）")
     ap.add_argument("--start-lon", type=float, default=None, help="起始点经度（WGS-84，默认读环境变量 LEPAO_START_LON 或内置示例）")
+    ap.add_argument("--track-file", default=None, help="6 点标准操场跑道 JSON 文件路径（任意顺序自动归一化，消除椭圆歪斜）")
+    ap.add_argument("--track-coord", default="gcj02", choices=("gcj02", "wgs84", "bd09"),
+                    help="跑道坐标文件的坐标系（默认 gcj02；JSON 内含 coord_system 时优先生效）")
     ap.add_argument("--vm-index", type=int, default=None, help="MuMu 模拟器多开实例编号（默认读环境变量 MUMU_VM_INDEX，未设置则为 0）")
     ap.add_argument("--check", action="store_true", help="仅执行启动前环境与设备特征自检，不启动跑步")
     ap.add_argument("--skip-check", action="store_true", help="跳过启动前环境与设备特征自检")
     args = ap.parse_args()
 
+    track_anchors = load_stadium_anchors(args.track_file, coord_system=args.track_coord) if args.track_file else None
     _lock_fh = None if args.check else _acquire_run_lock()
 
     vm_index = args.vm_index if args.vm_index is not None else int(os.environ.get("MUMU_VM_INDEX", "0"))
@@ -919,7 +1024,7 @@ def main():
     runner = CampusRunner(client, args.pace, args.km, args.cps,
                           auto_start=args.auto_start, auto_finish=args.auto_finish,
                           start_lat=args.start_lat, start_lon=args.start_lon,
-                          adb_serial=serial)
+                          adb_serial=serial, track_anchors_wgs84=track_anchors)
     try:
         runner.run()
     except KeyboardInterrupt:

@@ -1,84 +1,115 @@
-import os
-import sys
-import time
+# -*- coding: utf-8 -*-
+"""步道乐跑 · 自由跑 2 公里（支持自定义 6 点标准操场，自动归一化点序与起跑 GPS 归位）。"""
+import argparse
 import math
+import os
 import random
 import subprocess
+import sys
+import time
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "assistant"))
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "assistant", "src"))
+_ROOT = os.path.dirname(os.path.abspath(__file__))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+for _extra in (os.path.join(_ROOT, "assistant"), os.path.join(_ROOT, "assistant", "src")):
+    if _extra not in sys.path:
+        sys.path.append(_extra)
 
-from lepao.geo import gcj02_to_wgs84, offset_meters
-from lepao.mumu import MuMuLocationClient
+from lepao.geo import haversine, offset_meters
+from lepao.mumu import MuMuLocationClient, discover_mumu
+from lepao.routes import PreparedRoute, StadiumBand, convert_anchors_to_wgs84, load_stadium_anchors, make_plan
 from lepao.sensors import StepFeeder
-from lepao.routes import StadiumBand, make_plan, PreparedRoute
 
-MANAGER = r"D:\Program Files\Netease\MuMu\nx_main\MuMuManager.exe"
-ADB = r"D:\Program Files\Netease\MuMu\nx_main\adb.exe"
-SERIAL = "127.0.0.1:16384"
+DEFAULT_PTS_GCJ = [
+    [31.638375, 118.901398],
+    [31.637982, 118.901982],
+    [31.637124, 118.901982],
+    [31.636731, 118.901398],
+    [31.637124, 118.900813],
+    [31.637982, 118.900813],
+]
 
-def adb_shell(cmd):
-    return subprocess.run([ADB, "-s", SERIAL, "shell", cmd],
-                          capture_output=True, text=True, timeout=15).stdout.strip()
 
-def tap(x, y):
-    adb_shell(f"input tap {x} {y}")
+def _settle_start_gps(client, start_pos, timeout=12.0, tol_m=15.0):
+    """反复下发起点坐标并回读 GPS，确保起跑前脱离 MuMu 旧缓存坐标，消除首段大斜线。"""
+    deadline = time.monotonic() + timeout
+    last_dist = None
+    while time.monotonic() < deadline:
+        client.set_wgs84(*start_pos)
+        try:
+            fix = client.gps_status().get("location")
+            if fix:
+                last_dist = haversine(fix[0], fix[1], start_pos[0], start_pos[1])
+                if last_dist <= tol_m:
+                    return True, last_dist
+        except Exception:
+            pass
+        time.sleep(0.8)
+    return False, last_dist
 
-def swipe(x1, y1, x2, y2, duration_ms):
-    adb_shell(f"input swipe {x1} {y1} {x2} {y2} {duration_ms}")
 
 def main():
+    ap = argparse.ArgumentParser(description="步道乐跑 · 6 点操场自由跑（自动归一化点序）")
+    ap.add_argument("--vm-index", type=int, default=None, help="MuMu 多开实例编号（默认读 MUMU_VM_INDEX 或 0）")
+    ap.add_argument("--track-file", default=None, help="自定义 6 点操场 JSON 文件路径（任意顺序自动归一化）")
+    ap.add_argument("--coord-system", default="gcj02", choices=("gcj02", "wgs84", "bd09"),
+                    help="跑道坐标坐标系（默认 gcj02；JSON 内有 coord_system 时优先采用）")
+    ap.add_argument("--km", type=float, default=2.10, help="目标里程，公里（默认 2.10）")
+    ap.add_argument("--pace", type=float, default=5.35, help="目标配速，分钟/公里（默认 5.35，即约 5'21\"/km）")
+    args = ap.parse_args()
+
+    vm_index = args.vm_index if args.vm_index is not None else int(os.environ.get("MUMU_VM_INDEX", "0"))
+    os.environ["MUMU_VM_INDEX"] = str(vm_index)
+
     print("=" * 50, flush=True)
-    print("      步道乐跑 · 自由跑 2 公里实测程序", flush=True)
+    print("      步道乐跑 · 自由跑操场闭环程序", flush=True)
     print("=" * 50, flush=True)
 
-    client = MuMuLocationClient(vm_index=0, manager_path=MANAGER)
+    disc = discover_mumu()
+    client = MuMuLocationClient(vm_index=vm_index, manager_path=disc.get("manager"), adb_path=disc.get("adb"))
     client.ensure_gps_enabled()
 
-    # 1. 跑道参考线六点 (标准田径场示例坐标)
-    pts_gcj = [
-        [31.638375, 118.901398],
-        [31.637982, 118.901982],
-        [31.637124, 118.901982],
-        [31.636731, 118.901398],
-        [31.637124, 118.900813],
-        [31.637982, 118.900813],
-    ]
-    pts_wgs = [list(reversed(gcj02_to_wgs84(p[1], p[0]))) for p in pts_gcj]
+    # 1. 加载并自动归一化 6 点操场控制点（任意输入顺序/顺逆时针均自动还原真实主轴朝向）
+    if args.track_file:
+        pts_wgs = load_stadium_anchors(args.track_file, coord_system=args.coord_system)
+    else:
+        pts_wgs = convert_anchors_to_wgs84(DEFAULT_PTS_GCJ, coord_system="gcj02")
     band = StadiumBand(pts_wgs)
-    plan = make_plan(band, laps=6.0)
+    target_dist_m = max(100.0, args.km * 1000.0)
+    laps = max(2.0, math.ceil((target_dist_m + 500.0) / band.perimeter))
+    plan = make_plan(band, laps=laps)
     route = PreparedRoute(band, plan)
+    print(f"[1/4] 跑道已就绪：单圈 {band.perimeter:.1f}m | 主轴方位 {band.axis_bearing_deg:.1f}°（已自动归一化点序）", flush=True)
 
-    # 2. 提前下发起点定位
+    # 2. 提前下发起点并等待 GPS 收敛，防止首段从缓存坐标拉出大斜线
     start_pos = route.position_at(0)
-    client.set_wgs84(*start_pos)
-    print(f"[1/4] 定位已就绪：田径场起点 ({start_pos[0]:.6f}, {start_pos[1]:.6f})", flush=True)
+    ok_fix, err_m = _settle_start_gps(client, start_pos, timeout=10.0)
+    fix_msg = f"已收敛 (偏差 {err_m:.1f}m)" if ok_fix and err_m is not None else "已预下发（将在进图后二次锁定）"
+    print(f"[1/4] 起点定位 ({start_pos[0]:.6f}, {start_pos[1]:.6f})：{fix_msg}", flush=True)
 
     # 3. 调起自由跑页面
-    top = adb_shell("dumpsys activity activities | grep -E 'topResumedActivity'")
+    top = client.adb_shell("dumpsys", "activity", "activities")
     if "MapRunActivity" not in top:
         print("[2/4] 正在模拟点击进入自由跑…", flush=True)
-        # 点击开始乐跑
-        tap(540, 1209)
-        time.sleep(1.2)
-        # 点击自由跑
-        tap(735, 1165)
+        client.adb_shell("input", "tap", "540", "1209")
+        time.sleep(1.5)
+        client.adb_shell("input", "tap", "735", "1165")
         time.sleep(2.0)
-        
-        # 确认是否已进入 MapRunActivity
+
         for _ in range(10):
-            top = adb_shell("dumpsys activity activities | grep -E 'topResumedActivity'")
+            top = client.adb_shell("dumpsys", "activity", "activities")
             if "MapRunActivity" in top:
                 break
-            time.sleep(1)
+            time.sleep(1.0)
 
-    print("[3/4] 步道乐跑记录界面已启动，开始下发 GPS 轨迹与传感器步数…", flush=True)
+    # 进入跑步地图页后再做一次短时 GPS 锁定，确保首点精准落在跑道上
+    _settle_start_gps(client, start_pos, timeout=6.0)
+    print("[3/4] 步道乐跑记录界面已就绪，开始沿操场椭圆下发 GPS 轨迹与传感器步数…", flush=True)
 
     # 4. 配置运行参数
-    target_dist_m = 2100.0  # 2.10 公里，满 2 公里达标
-    base_speed_kmh = 11.2   # 约 5分21秒/公里，在 3'00" ~ 8'00" 安全区间
-    base_speed_mps = base_speed_kmh / 3.6
-    cadence = 168           # 168 步/分 自然步频
+    pace_s = max(180.0, min(480.0, args.pace * 60.0))
+    base_speed_mps = 1000.0 / pace_s
+    cadence = 84
     lap_length = route.lap_length_m
 
     feeder = StepFeeder(client, cadence=cadence, logger=lambda _: None)
@@ -88,7 +119,6 @@ def main():
     t0 = time.time()
     last_log = t0
     next_tick = t0
-    stats_points = 0
     drift_n, drift_e = 0.0, 0.0
     last_lap = -1
 
@@ -96,26 +126,23 @@ def main():
         while dist < target_dist_m:
             now = time.time()
             dt = 0.5 * (1.0 + random.uniform(-0.05, 0.05))
-            # 微量速度波动
-            speed = base_speed_mps * (1.0 + random.uniform(-0.06, 0.06))
+            speed = base_speed_mps * (1.0 + random.uniform(-0.05, 0.05))
             dist += speed * dt
 
             lap_now = int(dist // lap_length)
             if lap_now != last_lap:
                 last_lap = lap_now
                 ang = random.uniform(0, 2 * math.pi)
-                r = random.uniform(0, 0.8)
+                r = random.uniform(0, 0.6)
                 drift_n, drift_e = r * math.cos(ang), r * math.sin(ang)
 
             lat, lon = route.position_at(dist)
-            bearing = math.radians(route.bearing_at(dist))
             lat, lon = offset_meters(lat, lon,
-                                     drift_n + random.gauss(0, 0.4),
-                                     drift_e + random.gauss(0, 0.4))
+                                     drift_n + random.gauss(0, 0.25),
+                                     drift_e + random.gauss(0, 0.25))
 
             try:
                 client.set_wgs84(lat, lon)
-                stats_points += 1
             except Exception:
                 pass
 
@@ -124,9 +151,9 @@ def main():
                 pct = min(100.0, dist / target_dist_m * 100.0)
                 remaining = max(0.0, target_dist_m - dist)
                 eta_s = int(remaining / speed)
-                pace_s = int(1000.0 / speed)
-                pace_str = f"{pace_s // 60}'{pace_s % 60:02d}\""
-                print(f"[进度] 已跑 {dist/1000.0:.2f} / 2.10 km ({pct:.1f}%) | "
+                p_s = int(1000.0 / speed)
+                pace_str = f"{p_s // 60}'{p_s % 60:02d}\""
+                print(f"[进度] 已跑 {dist/1000.0:.2f} / {target_dist_m/1000.0:.2f} km ({pct:.1f}%) | "
                       f"配速: {pace_str} | 步数: {feeder.steps} | "
                       f"耗时: {int(elapsed)//60:02d}:{int(elapsed)%60:02d} | "
                       f"预计剩余: {eta_s//60:02d}:{eta_s%60:02d}", flush=True)
@@ -141,25 +168,28 @@ def main():
     finally:
         feeder.stop()
 
-    print("[4/4] 2.10 公里已跑满，正在暂停并结束记录…", flush=True)
-    # 长按暂停
-    swipe(540, 1812, 540, 1812, 2500)
+    print(f"[4/4] {target_dist_m/1000.0:.2f} 公里已跑满，正在暂停并结束记录…", flush=True)
+    client.adb_shell("input", "swipe", "540", "1812", "540", "1812", "2500")
     time.sleep(1.5)
-    # 长按停止
-    swipe(792, 1812, 792, 1812, 2500)
+    client.adb_shell("input", "swipe", "792", "1812", "792", "1812", "2500")
     time.sleep(1.5)
-    # 点击确认保存/结束
-    tap(735, 1128)
+    client.adb_shell("input", "tap", "735", "1128")
     time.sleep(3.0)
 
-    # 截图
-    adb_shell("screencap -p /sdcard/freerun_done.png")
-    subprocess.run([ADB, "-s", SERIAL, "pull", "/sdcard/freerun_done.png", "./freerun_done.png"],
-                   capture_output=True)
+    try:
+        client.adb_shell("screencap", "-p", "/sdcard/freerun_done.png")
+        adb_bin = client.adb_path
+        serial = getattr(client, "_adb_serial", None)
+        if adb_bin and serial:
+            subprocess.run([adb_bin, "-s", serial, "pull", "/sdcard/freerun_done.png", "./freerun_done.png"],
+                           capture_output=True)
+    except Exception:
+        pass
     print("=" * 50, flush=True)
-    print("      测试自由跑 2.10 公里顺利完成！", flush=True)
+    print(f"      测试自由跑 {target_dist_m/1000.0:.2f} 公里顺利完成！", flush=True)
     print(f"      总用时: {int(time.time() - t0)//60} 分钟 | 总步数: {feeder.steps}", flush=True)
     print("=" * 50, flush=True)
+
 
 if __name__ == "__main__":
     main()
