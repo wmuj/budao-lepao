@@ -16,6 +16,7 @@
 
 [💡 项目初衷](#-项目初衷) •
 [📸 运行效果](#-实机运行效果) •
+[✨ 近期升级](#-v20-核心特性) •
 [🧠 核心算法原理](#-核心算法与技术创新) •
 [🏗️ 系统架构](#-系统工程架构) •
 [🚀 快速上手](#-快速上手) •
@@ -66,6 +67,17 @@
 
 ---
 
+## ✨ v2.0 核心特性
+
+- **多分辨率 OCR**：按实际截图比例裁剪，兼容 `720×1280`、`1080×1920`、`1080×2340` 等竖屏；同行文字框自动拼接。
+- **1～5 个打卡点与防误结束**：优先读取顶部打卡数，过滤里程/用时尖峰；连续两次有效读数达标后才自动收尾。
+- **操场与马路双模式**：6 点操场按几何主轴归一化，避免点序导致歪斜；支持小区马路折线、闭合/折返、固定起点与米级微调。
+- **启动自检**：运行前检查分辨率、竖屏、Android/App 版本、ROOT 与定位设置，提前提示常见问题。
+- **配置向导**：`--init-config` 生成本校 `config.json`，命令行参数可覆盖配置，支持双击 `.bat` 启动。
+- **自动化回归**：77 项单元测试覆盖视觉、路线、MuMu 与控制逻辑，另有 11 个离线仿真场景。
+
+---
+
 ## 🥊 方案对比：为什么这是终极解决方案？
 
 | 维度 | 传统抓包 / 逆向协议挂 (已淘汰) | 传统 UI 脚本 / 模拟器死循环 (极不稳定) | 🌟 本项目 (`budao-lepao`) |
@@ -107,7 +119,7 @@ $$\vec{v} = - v_{\text{run}} \cdot \frac{\nabla d}{\|\nabla d\|_2}$$
 
 ### 4. 真实物理加速度计脉冲注入
 * App 内部通过传感器事件监听（SensorEventListener）检测加速度峰谷判定步数与防作弊运动状态；
-* 系统通过 MuMu 内核网关以符合真实步频（175~185 spm）的频率定时发送 `shake` 脉冲，使虚拟传感器产生 $9.8 \to 40 \to 30 \to 9.8\text{ m/s}^2$ 的生理级峰谷，确保步数、步频与里程在高校后台完全拟合。
+* 系统通过 MuMu 内核网关定时发送 `shake`，产生**安全节流频率下的加速度计峰谷脉冲**（$9.8 \to 40 \to 30 \to 9.8\text{ m/s}^2$）；`StepFeeder` 按模拟器处理能力限流，避免请求排队，并为客户端提供运动状态信号。
 
 ---
 
@@ -161,9 +173,9 @@ budao-lepao/
 ├── lepao/                    # 底层虚拟化通信与传感器驱动引擎
 │   ├── __init__.py
 │   ├── geo.py                # 大地测量学坐标转换 (WGS-84/GCJ-02/BD-09) 与测距
-│   ├── mumu.py               # MuMu 本地网关通信、ADB 指令与窗口状态管理
+│   ├── mumu.py               # MuMu 进程/多路径发现、ADB 兜底、坐标转换与网关定位
 │   ├── sensors.py            # 加速度计脉冲发生器与步频自适应调节
-│   ├── routes.py             # 操场跑道环线拟合模型
+│   ├── routes.py             # 6 点操场归一化、马路折线/折返与轨迹配置
 │   ├── track.py              # 运动轨迹建模与序列化
 │   └── autolink.py           # 路径连通性检测
 └── tools/                    # 历史单点测试与调试工具集
@@ -179,7 +191,41 @@ budao-lepao/
 
 ## 🚀 快速上手
 
-### 1. 环境准备
+准备好 Windows 10/11、Python 3.10～3.12，以及已启动并登录 App 的 MuMu 后，按以下 3 步操作。首次安装请先核对下方的[环境要求与防闪退配置](#环境要求与防闪退配置)。
+
+### 1. 获取项目并安装依赖
+
+在终端执行；已有仓库时，进入项目目录后只需安装依赖：
+
+```bash
+git clone https://github.com/wmuj/budao-lepao.git
+cd budao-lepao
+pip install -r requirements.txt
+```
+
+### 2. 生成本校配置
+
+运行交互向导，填写实例、配速、公里数、打卡数及本校起点/轨迹：
+
+```bash
+python campus_run.py --init-config
+```
+
+向导只生成本地 `config.json`，不会覆盖已有文件；`config.json` 已加入 `.gitignore`。
+
+### 3. 自检后运行
+
+先运行 `--check`，通过后再执行运行命令：
+
+```bash
+python campus_run.py --config config.json --check
+python campus_run.py --config config.json --auto-start --auto-finish
+```
+
+也可在自检通过后双击项目根目录的 `start_campus_run.bat`：它会读取 `config.json` 并启用自动起跑/收尾，沿用本校的公里数与打卡数设置。
+
+### 环境要求与防闪退配置
+
 1. **操作系统**：Windows 10 / 11 64位
 2. **Python 环境**：Python 3.10 ~ 3.12
 3. **Android 模拟器与 App 版本（防闪退关键！）**：安装 [网易 MuMu 模拟器 12](https://mumu.163.com/)
@@ -190,45 +236,24 @@ budao-lepao/
      * > 本仓库遵循开源规范，**不分发任何官方或第三方修改版 APK**，请自行通过正规历史版本渠道核对官方签名后获取 `v4.3.1`。
    * 模拟器使用手机竖屏，支持按实际截图尺寸缩放，包括 `720×1280`、`1080×1920`、`1080×2340`；`--check` 会检测横屏、运行时旋转及异常比例。
    * 模拟器系统设置中开启定位服务（高精度模式），**不要开启任何第三方模拟定位（Mock Location）应用**
-   * 安装完成后，建议先执行一次环境与设备特征自检：
-     ```bash
-     python campus_run.py --check
-     ```
 
-### 2. 安装项目依赖
-克隆本项目到本地后，在命令行执行：
-```bash
-git clone https://github.com/wmuj/budao-lepao.git
-cd budao-lepao
-pip install -r requirements.txt
-```
+### 配置规则与兼容用法
 
-### 3. 创建本校配置、自检、运行
-
-首次使用，在项目目录运行交互向导，填写实例、配速、公里数、打卡数及本校起点/轨迹：
-
-```bash
-python campus_run.py --init-config
-python campus_run.py --config config.json --check
-python campus_run.py --config config.json --auto-start --auto-finish
-```
-
-向导只生成本地配置，已有文件不会被覆盖。也可将 `config.example.json` 复制为 `config.json` 后编辑；模板中的起点和轨迹为 `null`，需要填写自己的 WGS-84 起点或轨迹路径。没有配置文件时，原 CLI 默认值与环境变量行为保留。
+也可将 `config.example.json` 复制为 `config.json` 后编辑；模板中的起点和轨迹为 `null`，需要填写自己的 WGS-84 起点或轨迹路径。没有配置文件时，原 CLI 默认值与环境变量行为保留。
 
 配置优先级为：**显式 CLI 参数 > 配置文件 > 原有默认值/环境变量回退**。默认读取当前工作目录的 `config.json`，也可以用 `--config` 指定其他文件。配置中的 `track_file`、`mumu_dir` 相对路径以配置文件所在目录为基准；CLI 中的相对路径以当前工作目录为基准。`fixed_start: null` 表示采用轨迹文件/模式默认值，`false` 明确要求随机起点；用 `--no-fixed-start` 可覆盖配置中的 `true`。
 
-`config.json` 已在 `.gitignore` 中，请将个人坐标保留本地；使用其他配置文件名时也应自行加入忽略列表。
+个人坐标请保留本地；使用其他配置文件名时，也应自行加入 `.gitignore`。
 
-MuMu 已运行、App 已登录后，也可以在项目根目录双击：
-```bat
-start_campus_run.bat
-```
-双击入口会读取配置并启用自动起跑/收尾，不再用固定的公里数与打卡数覆盖本校设置。原命令仍可直接使用：
+原 CLI 命令仍可直接使用：
+
 ```bash
 python campus_run.py --pace 6.0 --km 2.05 --cps 2 --auto-start --auto-finish
 ```
 
-#### CLI 参数完整说明：
+<details>
+<summary><b>查看完整 CLI 参数（19 项）</b></summary>
+
 | 参数 | 类型 | 默认值 | 参数含义与作用 |
 | :--- | :---: | :---: | :--- |
 | `--config` | `path` | 当前目录 `config.json`（若存在） | 加载 JSON 配置；显式 CLI 参数优先 |
@@ -251,7 +276,11 @@ python campus_run.py --pace 6.0 --km 2.05 --cps 2 --auto-start --auto-finish
 | `--check` | `flag` | 关闭 | 检查分辨率/竖屏、Android/App 版本、ROOT、Mock 定位、传感器和设备指纹，不启动跑步 |
 | `--skip-check` | `flag` | 关闭 | 跳过启动前自检直接运行 |
 
-#### 自定义轨迹示例（`track.json`）：
+</details>
+
+<details>
+<summary><b>查看 track.json 双场景示例：马路折线 / 6 点操场</b></summary>
+
 * **场景 A：沿小区/校园马路跑（`mode: "polyline"`，推荐沿马路取点时使用！）**  
   严格按你在高德/腾讯地图拾取的 GCJ-02 点序紧贴马路跑，不强行拟合椭圆，且默认固定从第 1 点起跑（单条直马路用 `"loop": "back_and_forth"` 往返折返，绕小区一圈用 `"loop": "closed"` 闭合）：
   ```json
@@ -288,7 +317,10 @@ python campus_run.py --pace 6.0 --km 2.05 --cps 2 --auto-start --auto-finish
 * **纯沿轨迹自由跑（不跑方格探测）**：`python campus_run.py --track-file track.json --cps 0 --km 2.05 --auto-start --auto-finish`（或使用 `python run_freerun_2km.py --track-file track.json`）
 * **定向打卡 + 轨迹巡航**：`python campus_run.py --track-file track.json --cps 2 --km 2.05 --auto-start --auto-finish`
 
-### 4. 自动化回归与离线仿真（无须模拟器）
+</details>
+
+### 自动化回归与离线仿真（无须模拟器）
+
 测试运行器只使用 Python 标准库 `unittest`，项目运行依赖仍按 `requirements.txt` 安装，不增加 pip 依赖：
 ```bash
 python -m unittest discover -s tests -v
@@ -356,6 +388,30 @@ python campus_run_sim.py
 打卡数优先取顶部“已打卡”标签对应的 `0～9` 整数；全文检测漏掉单个数字时，会按标签定位数字区域、归一化尺寸后再次识别。顶部不可读时才采用底部已完成文字/绿勾行数，同一行不会重复计数。
 
 里程与用时都经过单调时钟校验。里程单帧增量上限为 `max(60m, 5.5m/s × dt + 30m)`，超出时保留上一有效值但将本帧判为无效；`0.40 → 0.80 → 0.42` 不会污染缓存。两次实际读取连续满足打卡数和目标里程后才允许收尾，漏读和不达标读数会重置确认。若 App 离开前台，诊断会明确提示可能闪退到桌面/游戏中心，并提示检查 ROOT 和 App/Android 版本。
+
+<details>
+<summary><b>Q5：沿小区马路取点离马路有距离 / 每次起跑点不一样怎么办？</b></summary>
+
+- **先确认轨迹模式与起点**：在 `track.json` 中设置 `"mode": "polyline"`，按实际行进顺序取点，并在转弯处补点；单条马路设 `"loop": "back_and_forth"` 往返，绕小区一圈则用 `"loop": "closed"`。设置 `"fixed_start": true` 可固定从第 1 个取点位置起跑；只沿轨迹跑时搭配 `--cps 0`。
+- **整条轨迹只偏几米**：用 `track.json` 的 `offset_north_m` / `offset_east_m` 微调，正值向北/向东，负值向南/向西。也可使用 CLI 的 `--offset-north` / `--offset-east`；配置文件 `config.json` 中对应键为 `offset_north` / `offset_east`，与轨迹文件中的偏移会叠加。
+- **整条轨迹偏数百米**：先核对取点来源与 `coord_system`（高德/腾讯通常为 `gcj02`），再确认 MuMu 底层定位坐标系。`--mumu-coord` 默认 `bd09`，个别旧版可按实际情况切换为 `gcj02` 或 `wgs84`；坐标系匹配后再做米级微调。
+
+</details>
+
+<details>
+<summary><b>Q6：提示“未找到 adb”或自定义 MuMu 路径识别不到怎么办？</b></summary>
+
+先启动目标 MuMu 实例，再运行 `--check`。安装目录发现已支持**运行进程反查**，ADB 查找兼容新版 `nx_main/`、经典 `shell/` 及实例目录，最后回退到系统 `PATH` 中的 `adb`。
+
+仍未识别时，显式指定安装根目录（替换为实际路径）：
+
+```bash
+python campus_run.py --mumu-dir "D:\MuMuPlayer-12.0" --check
+```
+
+多开实例再加 `--vm-index 1` 等实际编号。也可将目录写入 `config.json` 的 `mumu_dir`，或设置环境变量 `MUMU_HOME`；若单独使用已有 ADB，可将其目录加入系统 `PATH`，或用 `ADB_PATH` 指向具体的 `adb.exe`。
+
+</details>
 
 ---
 
