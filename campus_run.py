@@ -23,6 +23,7 @@ import argparse
 import json
 import math
 import os
+import random
 import re
 import subprocess
 import sys
@@ -41,8 +42,11 @@ from lepao.mumu import MuMuLocationClient, discover_mumu # noqa: E402
 from lepao.routes import (                               # noqa: E402
     PreparedRoute,
     StadiumBand,
+    build_polyline_route,
     load_stadium_anchors,
+    load_track_config,
     make_plan,
+    nearest_band_phase,
 )
 from lepao.sensors import StepFeeder, cadence_for_speed  # noqa: E402
 
@@ -112,7 +116,8 @@ class CampusRunner:
                  log=lambda s: print(s, flush=True), watcher: bool = True, source: str = "screen",
                  auto_start: bool = False, auto_finish: bool = False,
                  start_lat: float | None = None, start_lon: float | None = None,
-                 adb_serial: str | None = None, track_anchors_wgs84=None):
+                 adb_serial: str | None = None, track_anchors_wgs84=None,
+                 track_config: dict | None = None, fixed_start: bool | None = None):
         self.c = client
         self.log = log
         self.target_pace_s = max(PACE_MIN_S + 30, min(PACE_MAX_S - 30, pace_min_km * 60.0))
@@ -129,19 +134,50 @@ class CampusRunner:
             serial=adb_serial,
         ) if source == "screen" else None
 
-        # 可选：6 点标准操场跑道环带（自动归一化点序，巡航与自由跑平滑贴合椭圆）
+        # 可选轨迹：支持 6 点标准操场 (stadium) 与沿马路/小区自定义折线 (polyline)
         self.band = None
         self.track_plan = None
         self.track_route = None
         self.track_dist = 0.0
-        if track_anchors_wgs84 is not None:
-            self.band = StadiumBand(track_anchors_wgs84)
-            laps = max(2.0, math.ceil((target_km * 1000.0 + 800.0) / self.band.perimeter))
-            self.track_plan = make_plan(self.band, laps=laps)
-            self.track_route = PreparedRoute(self.band, self.track_plan)
-            self.default_start = self.track_route.position_at(0)
-            self.log("已加载 6 点操场跑道：单圈 %.1f m，主轴方位 %.1f°（自动归一化点序）" % (
-                self.band.perimeter, self.band.axis_bearing_deg))
+        if track_config is None and track_anchors_wgs84 is not None:
+            track_config = {
+                "mode": "stadium",
+                "points_wgs": list(track_anchors_wgs84),
+                "raw_first_wgs": tuple(track_anchors_wgs84[0]),
+                "fixed_start": bool(fixed_start) if fixed_start is not None else False,
+            }
+        if track_config is not None:
+            tmode = track_config.get("mode", "stadium")
+            use_fixed = fixed_start if fixed_start is not None else bool(track_config.get("fixed_start", tmode == "polyline"))
+            if tmode == "polyline":
+                self.track_route = build_polyline_route(
+                    track_config["points_wgs"],
+                    loop=track_config.get("loop", "closed"),
+                    corner_radius_m=track_config.get("corner_radius_m", 2.5),
+                )
+                self.track_dist = 0.0 if use_fixed else random.SystemRandom().uniform(0.0, self.track_route.length)
+                self.default_start = self.track_route.position_at(self.track_dist)
+                self.log("已加载马路/自定义折线轨迹：%d 个点，单圈 %.1f m，循环=%s，起跑点=%s" % (
+                    len(track_config["points_wgs"]),
+                    self.track_route.length,
+                    self.track_route.loop_type,
+                    "固定(第1点)" if use_fixed else "随机",
+                ))
+            else:
+                self.band = StadiumBand(track_config["points_wgs"])
+                laps = max(2.0, math.ceil((target_km * 1000.0 + 800.0) / self.band.perimeter))
+                fixed_phase = None
+                if use_fixed:
+                    ref_pt = (start_lat, start_lon) if (start_lat is not None and start_lon is not None) else track_config.get("raw_first_wgs")
+                    fixed_phase = nearest_band_phase(self.band, ref_pt) if ref_pt is not None else 0.0
+                self.track_plan = make_plan(self.band, laps=laps, fixed_phase_m=fixed_phase)
+                self.track_route = PreparedRoute(self.band, self.track_plan)
+                self.default_start = self.track_route.position_at(0)
+                self.log("已加载 6 点操场跑道：单圈 %.1f m，主轴方位 %.1f°，起跑点=%s（自动归一化点序）" % (
+                    self.band.perimeter,
+                    self.band.axis_bearing_deg,
+                    "固定" if use_fixed else "随机",
+                ))
         else:
             # 默认校园田径场起点 (支持参数传入或环境变量，默认提供示例坐标)
             def_lat = start_lat if start_lat is not None else float(os.environ.get("LEPAO_START_LAT", "31.638994"))
@@ -305,7 +341,7 @@ class CampusRunner:
             if dt > 0:
                 step_m = min(rem, self.v * min(dt, 2.0))
                 self.track_dist += step_m
-                if self.track_dist >= self.track_route.total_distance_m - 1.0:
+                if self.track_dist >= self.track_route.total_distance_m:
                     self.track_dist %= self.track_route.lap_length_m
                 self.lat, self.lon = self.track_route.position_at(self.track_dist)
                 self.bearing = self.track_route.bearing_at(self.track_dist)
@@ -941,9 +977,19 @@ def main():
     ap.add_argument("--auto-finish", action="store_true", help="达标后自动长按结束并保存")
     ap.add_argument("--start-lat", type=float, default=None, help="起始点纬度（WGS-84，默认读环境变量 LEPAO_START_LAT 或内置示例）")
     ap.add_argument("--start-lon", type=float, default=None, help="起始点经度（WGS-84，默认读环境变量 LEPAO_START_LON 或内置示例）")
-    ap.add_argument("--track-file", default=None, help="6 点标准操场跑道 JSON 文件路径（任意顺序自动归一化，消除椭圆歪斜）")
+    ap.add_argument("--track-file", default=None, help="自定义轨迹 JSON 文件路径（支持 6 点标准操场或沿马路任意点数折线）")
     ap.add_argument("--track-coord", default="gcj02", choices=("gcj02", "wgs84", "bd09"),
                     help="跑道坐标文件的坐标系（默认 gcj02；JSON 内含 coord_system 时优先生效）")
+    ap.add_argument("--track-mode", default=None, choices=("stadium", "polyline"),
+                    help="轨迹模式：stadium=标准 6 点操场椭圆，polyline=严格沿马路/自定义点序（不拟合椭圆）")
+    ap.add_argument("--track-loop", default=None, choices=("closed", "back_and_forth"),
+                    help="polyline 模式循环方式：closed=首尾闭合环形，back_and_forth=沿单条马路往返折返")
+    ap.add_argument("--fixed-start", action="store_true",
+                    help="固定从起跑点（track.json 第 1 点）开始，不再每次随机选起点（polyline 模式默认已开启）")
+    ap.add_argument("--offset-north", type=float, default=0.0, help="定位微调：向北偏移米数（负数为向南，默认 0）")
+    ap.add_argument("--offset-east", type=float, default=0.0, help="定位微调：向东偏移米数（负数为向西，默认 0）")
+    ap.add_argument("--mumu-coord", default="bd09", choices=("bd09", "gcj02", "wgs84"),
+                    help="MuMu 模拟器虚拟定位底层坐标系（默认 bd09；若老版本偏差约数百米可试 gcj02/wgs84）")
     ap.add_argument("--vm-index", type=int, default=None, help="MuMu 模拟器多开实例编号（默认读环境变量 MUMU_VM_INDEX，未设置则为 0）")
     ap.add_argument("--mumu-dir", default=None, help="手动指定 MuMu 模拟器安装根目录（等价设置环境变量 MUMU_HOME）")
     ap.add_argument("--check", action="store_true", help="仅执行启动前环境与设备特征自检，不启动跑步")
@@ -953,7 +999,13 @@ def main():
     if args.mumu_dir:
         os.environ["MUMU_HOME"] = args.mumu_dir
 
-    track_anchors = load_stadium_anchors(args.track_file, coord_system=args.track_coord) if args.track_file else None
+    track_cfg = load_track_config(
+        args.track_file,
+        coord_system=args.track_coord,
+        mode=args.track_mode,
+        loop=args.track_loop,
+        fixed_start=True if args.fixed_start else None,
+    ) if args.track_file else None
     _lock_fh = None if args.check else _acquire_run_lock()
 
     vm_index = args.vm_index if args.vm_index is not None else int(os.environ.get("MUMU_VM_INDEX", "0"))
@@ -1016,7 +1068,13 @@ def main():
                 pass
             time.sleep(2)
 
-    client = MuMuLocationClient(vm_index=vm_index, manager_path=manager, adb_path=adb_bin)
+    client = MuMuLocationClient(vm_index=vm_index, manager_path=manager, adb_path=adb_bin, mumu_coord=args.mumu_coord)
+    off_n = args.offset_north + (track_cfg["offset_north_m"] if track_cfg else 0.0)
+    off_e = args.offset_east + (track_cfg["offset_east_m"] if track_cfg else 0.0)
+    if off_n != 0.0 or off_e != 0.0:
+        ref_lat = (track_cfg["raw_first_wgs"][0] if track_cfg else (args.start_lat or 31.64))
+        client.set_offset_meters(off_n, off_e, ref_lat=ref_lat)
+        print(f"[定位补偿] 已应用位置微调：北 {off_n:+.1f}m，东 {off_e:+.1f}m（模拟器坐标系：{args.mumu_coord}）", flush=True)
     if args.check:
         res = run_preflight_check(client, vm_index=vm_index)
         raise SystemExit(0 if res["ok"] else 1)
@@ -1028,7 +1086,8 @@ def main():
     runner = CampusRunner(client, args.pace, args.km, args.cps,
                           auto_start=args.auto_start, auto_finish=args.auto_finish,
                           start_lat=args.start_lat, start_lon=args.start_lon,
-                          adb_serial=serial, track_anchors_wgs84=track_anchors)
+                          adb_serial=serial, track_config=track_cfg,
+                          fixed_start=True if args.fixed_start else None)
     try:
         runner.run()
     except KeyboardInterrupt:

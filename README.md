@@ -222,28 +222,52 @@ python campus_run.py --pace 6.0 --km 2.05 --cps 2 --auto-start --auto-finish
 | `--vm-index` | `int` | `0` | 指定 MuMu 多开实例编号（也可通过环境变量 `MUMU_VM_INDEX` 配置）。新建 Android 12 多开实例时通常为 `1` |
 | `--mumu-dir` | `path` | 自动发现 | 手动指定 MuMu 模拟器安装根目录（等价于环境变量 `MUMU_HOME`；自定义安装路径无法自动扫描时使用） |
 | `--start-lat` / `--start-lon` | `float` | 示例坐标 | 起始点 WGS-84 纬/经度（也可通过 `LEPAO_START_LAT` / `LEPAO_START_LON` 环境变量指定） |
-| `--track-file` | `path` | 无 | 自定义 6 点标准操场跑道 JSON 文件路径（支持任意输入顺序与顺/逆时针，自动归一化主轴方向；巡航和 `--cps 0` 自由跑将全程贴合椭圆） |
+| `--track-file` | `path` | 无 | 自定义轨迹 JSON 文件路径（支持 6 点标准操场 `stadium` 或沿马路任意点数折线 `polyline`） |
 | `--track-coord` | `str` | `gcj02` | `--track-file` 坐标文件的坐标系（`gcj02` / `wgs84` / `bd09`，若 JSON 内指定 `coord_system` 则优先采用） |
+| `--track-mode` | `str` | 自动 | `stadium`=标准 6 点操场椭圆；`polyline`=严格按点序沿马路/小区道路跑（不拟合椭圆、默认固定从第 1 点起跑） |
+| `--track-loop` | `str` | `closed` | `polyline` 循环方式：`closed`=首尾闭合环形；`back_and_forth`=沿单条马路往返折返 |
+| `--fixed-start` | `flag` | 操场关闭/马路开启 | 固定从 `track.json` 第 1 点（或 `--start-lat`/`--start-lon`）起跑，不再每次随机选起点 |
+| `--offset-north` / `--offset-east` | `float` | `0.0` | 定位米级微调（正数为向北/向东，负数为向南/向西；也可在 `track.json` 中写 `offset_north_m` / `offset_east_m`） |
+| `--mumu-coord` | `str` | `bd09` | MuMu 模拟器底层虚拟定位坐标系（默认 `bd09`；个别旧版模拟器若整体偏数百米可切换 `gcj02` / `wgs84`） |
 | `--check` | `flag` | 关闭 | 仅执行启动前环境与设备特征自检（Android 版本、App 版本、ROOT、Mock 定位、传感器、设备指纹），不启动跑步 |
 | `--skip-check` | `flag` | 关闭 | 跳过启动前自检直接运行 |
 
-#### 自定义 6 点操场跑道示例（`track.json`）：
-无需严格记忆 6 个点的顺/逆时针起点，系统会自动根据操场长轴几何特征归一化排布，杜绝“正南北操场跑成西北—东南向椭圆”：
-```json
-{
-  "coord_system": "gcj02",
-  "points": [
-    [31.638375, 118.901398],
-    [31.637982, 118.901982],
-    [31.637124, 118.901982],
-    [31.636731, 118.901398],
-    [31.637124, 118.900813],
-    [31.637982, 118.900813]
-  ]
-}
-```
-* **纯操场椭圆自由跑（不跑方格探测）**：`python campus_run.py --track-file track.json --cps 0 --km 2.05 --auto-start --auto-finish`（或使用 `python run_freerun_2km.py --track-file track.json`）
-* **定向打卡 + 操场椭圆巡航**：`python campus_run.py --track-file track.json --cps 2 --km 2.05 --auto-start --auto-finish`
+#### 自定义轨迹示例（`track.json`）：
+* **场景 A：沿小区/校园马路跑（`mode: "polyline"`，推荐沿马路取点时使用！）**  
+  严格按你在高德/腾讯地图拾取的 GCJ-02 点序紧贴马路跑，不强行拟合椭圆，且默认固定从第 1 点起跑（单条直马路用 `"loop": "back_and_forth"` 往返折返，绕小区一圈用 `"loop": "closed"` 闭合）：
+  ```json
+  {
+    "mode": "polyline",
+    "loop": "back_and_forth",
+    "coord_system": "gcj02",
+    "fixed_start": true,
+    "offset_north_m": 0,
+    "offset_east_m": 0,
+    "points": [
+      [31.638375, 118.901398],
+      [31.637982, 118.901410],
+      [31.637124, 118.901425]
+    ]
+  }
+  ```
+* **场景 B：标准 6 点田径场椭圆跑（`mode: "stadium"`，6 点默认模式）**  
+  无需严格记忆 6 个点的顺/逆时针起点，系统会自动根据操场长轴几何特征归一化排布，杜绝“正南北操场跑成西北—东南向椭圆”：
+  ```json
+  {
+    "mode": "stadium",
+    "coord_system": "gcj02",
+    "points": [
+      [31.638375, 118.901398],
+      [31.637982, 118.901982],
+      [31.637124, 118.901982],
+      [31.636731, 118.901398],
+      [31.637124, 118.900813],
+      [31.637982, 118.900813]
+    ]
+  }
+  ```
+* **纯沿轨迹自由跑（不跑方格探测）**：`python campus_run.py --track-file track.json --cps 0 --km 2.05 --auto-start --auto-finish`（或使用 `python run_freerun_2km.py --track-file track.json`）
+* **定向打卡 + 轨迹巡航**：`python campus_run.py --track-file track.json --cps 2 --km 2.05 --auto-start --auto-finish`
 
 ### 4. 极速离线仿真（无须模拟器）
 本项目内置了完备的离线闭环仿真测试套件，使用虚拟时钟和假 App 接口验证算法：

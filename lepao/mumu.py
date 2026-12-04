@@ -26,7 +26,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from .geo import wgs84_to_bd09
+from .geo import meters_per_degree, wgs84_to_bd09, wgs84_to_gcj02
 
 APP_NAME = "MuMuPlayer"
 DEFAULT_GATEWAY_PORT = 24576
@@ -592,22 +592,38 @@ class MuMuGateway:
 
 
 class MuMuLocationClient(MuMuGateway):
-    """兼容层：接收 WGS-84，内部转 BD-09 下发。"""
+    """兼容层：接收 WGS-84，默认转 BD-09 下发（可切换 gcj02/wgs84 与米级微调补偿）。"""
 
     def __init__(self, vm_index=None, manager_path=None, gateway_port=None,
-                 vm_config_path=None, timeout=3.0, prefer_http=True, address="", adb_path=None):
+                 vm_config_path=None, timeout=3.0, prefer_http=True, address="", adb_path=None,
+                 mumu_coord="bd09"):
         super().__init__(gateway_port=gateway_port, manager_path=manager_path,
                          adb_path=adb_path, vm_index=vm_index, timeout=timeout, address=address)
         self.prefer_http = prefer_http
         self.errors = 0
         self.position_correction = (0.0, 0.0)
+        kind = str(mumu_coord or "bd09").strip().lower()
+        if kind not in ("bd09", "gcj02", "wgs84"):
+            raise ValueError("不支持的模拟器坐标系：%s（可选 bd09 / gcj02 / wgs84）" % mumu_coord)
+        self.mumu_coord = kind
+
+    def set_offset_meters(self, north_m=0.0, east_m=0.0, ref_lat=31.64):
+        """按米级南北/东西偏移量设置位置补偿（正数向北/向东，负数向南/向西）。"""
+        mlat, mlon = meters_per_degree(ref_lat)
+        self.position_correction = (float(north_m) / mlat, float(east_m) / mlon)
+        return self.position_correction
 
     def set_wgs84(self, lat, lon):
         lat += self.position_correction[0]
         lon += self.position_correction[1]
-        lon_bd, lat_bd = wgs84_to_bd09(lon, lat)
+        if self.mumu_coord == "bd09":
+            lon_out, lat_out = wgs84_to_bd09(lon, lat)
+        elif self.mumu_coord == "gcj02":
+            lon_out, lat_out = wgs84_to_gcj02(lon, lat)
+        else:
+            lon_out, lat_out = lon, lat
         try:
-            return self.set_location_bd(lat_bd, lon_bd)
+            return self.set_location_bd(lat_out, lon_out)
         except Exception:
             self.errors += 1
             raise
