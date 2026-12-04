@@ -17,6 +17,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -30,6 +31,97 @@ from .geo import wgs84_to_bd09
 APP_NAME = "MuMuPlayer"
 DEFAULT_GATEWAY_PORT = 24576
 MANAGER_REL = os.path.join("nx_main", "MuMuManager.exe")
+MANAGER_RELS = (
+    os.path.join("nx_main", "MuMuManager.exe"),
+    os.path.join("shell", "MuMuManager.exe"),
+    "MuMuManager.exe",
+)
+
+
+def _mumu_root_from_path(path_str):
+    """由 MuMu 可执行文件或子目录路径反推安装根目录。"""
+    if not path_str:
+        return None
+    cleaned = str(path_str).strip().strip('"').strip("'")
+    if "," in cleaned and not os.path.exists(cleaned):
+        cleaned = cleaned.split(",", 1)[0].strip().strip('"')
+    p = Path(cleaned)
+    if p.is_file():
+        p = p.parent
+    cur = p
+    for _ in range(4):
+        if cur.is_dir():
+            if any((cur / sub).exists() for sub in ("nx_main", "shell", "vms", "nx_device", "MuMuManager.exe")):
+                if cur.name.lower() in ("nx_main", "shell") and cur.parent.is_dir():
+                    return str(cur.parent)
+                return str(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return str(p) if p.is_dir() else None
+
+
+def _running_mumu_roots():
+    """在 Windows 下从运行中的 MuMu 进程路径反推安装目录（兼容任意自定义路径）。"""
+    if sys.platform != "win32":
+        return []
+    targets = {
+        "mumuplayer.exe",
+        "mumunxmain.exe",
+        "mumunxdevice.exe",
+        "mumumanager.exe",
+        "mumuvmmheadless.exe",
+        "nemuheadless.exe",
+    }
+    roots = []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snap == ctypes.c_void_p(-1).value:
+            return []
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                if entry.szExeFile.lower() in targets:
+                    hproc = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, entry.th32ProcessID)
+                    if hproc:
+                        try:
+                            buf = ctypes.create_unicode_buffer(1024)
+                            size = wintypes.DWORD(len(buf))
+                            if k32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                                root = _mumu_root_from_path(buf.value)
+                                if root:
+                                    roots.append(root)
+                        finally:
+                            k32.CloseHandle(hproc)
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        return []
+    return roots
 
 
 def _candidate_roots():
@@ -37,34 +129,64 @@ def _candidate_roots():
     env = os.environ.get("MUMU_HOME")
     if env:
         roots.append(env)
+        inferred = _mumu_root_from_path(env)
+        if inferred:
+            roots.append(inferred)
+    roots.extend(_running_mumu_roots())
     if sys.platform == "win32":
         try:
             import winreg
-            for hive, key in (
-                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Netease\MuMuPlayer"),
-                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Netease\MuMuPlayer"),
-                (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Netease\MuMuPlayer"),
-            ):
+            reg_keys = (
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Netease\MuMuPlayer", ("InstallDir", "InstallLocation")),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Netease\MuMuPlayer", ("InstallDir", "InstallLocation")),
+                (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Netease\MuMuPlayer", ("InstallDir", "InstallLocation")),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Netease\MuMuPlayer-12.0", ("InstallDir", "InstallLocation")),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Netease\MuMuPlayer-12.0", ("InstallDir", "InstallLocation")),
+                (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Netease\MuMuPlayer-12.0", ("InstallDir", "InstallLocation")),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer-12.0", ("InstallLocation", "DisplayIcon", "UninstallString")),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer-12.0", ("InstallLocation", "DisplayIcon", "UninstallString")),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer", ("InstallLocation", "DisplayIcon", "UninstallString")),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer", ("InstallLocation", "DisplayIcon", "UninstallString")),
+                (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer-12.0", ("InstallLocation", "DisplayIcon", "UninstallString")),
+            )
+            for hive, key, val_names in reg_keys:
                 try:
                     with winreg.OpenKey(hive, key) as k:
-                        val, _ = winreg.QueryValueEx(k, "InstallDir")
-                        if val:
-                            roots.append(val)
+                        for vname in val_names:
+                            try:
+                                val, _ = winreg.QueryValueEx(k, vname)
+                                root = _mumu_root_from_path(val)
+                                if root:
+                                    roots.append(root)
+                            except OSError:
+                                pass
                 except OSError:
                     pass
         except Exception:
             pass
-        for drive in ("C:", "D:", "E:", "F:"):
-            for sub in (r"\Program Files\NetEase\MuMu", r"\Program Files\MuMuPlayer-12.0",
-                        r"\Program Files (x86)\Netease\MuMuPlayer-12.0", r"\MuMuPlayer-12.0",
-                        r"\Netease\MuMu"):
+        for drive in ("C:", "D:", "E:", "F:", "G:"):
+            for sub in (
+                r"\Program Files\NetEase\MuMu",
+                r"\Program Files\Netease\MuMuPlayer-12.0",
+                r"\Program Files\Netease\MuMu Player 12",
+                r"\Program Files\MuMuPlayer-12.0",
+                r"\Program Files (x86)\Netease\MuMuPlayer-12.0",
+                r"\Program Files (x86)\NetEase\MuMu",
+                r"\MuMuPlayer-12.0",
+                r"\MuMu Player 12",
+                r"\Netease\MuMu",
+                r"\Netease\MuMuPlayer-12.0",
+                r"\MuMu",
+            ):
                 roots.append(drive + sub)
     roots.append(r"C:\Program Files\NetEase\MuMu")
     seen, out = set(), []
     for r in roots:
-        if r and r not in seen and os.path.isdir(r):
-            seen.add(r)
-            out.append(r)
+        if r and os.path.isdir(r):
+            norm = os.path.normcase(os.path.normpath(r))
+            if norm not in seen:
+                seen.add(norm)
+                out.append(r)
     return out
 
 
@@ -82,9 +204,10 @@ def discover_mumu():
     selected_index = int(os.environ.get("MUMU_VM_INDEX", "0"))
     info = {"root": None, "manager": None, "adb": None, "gateway_port": None, "vm_index": selected_index, "vms": []}
 
-    manager = _find_first(MANAGER_REL)
+    roots = _candidate_roots()
+    manager = _find_first(*MANAGER_RELS)
     if not manager:
-        for root in _candidate_roots():
+        for root in roots:
             for dp, _dn, fn in os.walk(root):
                 if "MuMuManager.exe" in fn:
                     manager = os.path.join(dp, "MuMuManager.exe")
@@ -93,20 +216,21 @@ def discover_mumu():
                 break
     info["manager"] = manager
     if manager:
-        info["root"] = os.path.dirname(os.path.dirname(manager))
+        info["root"] = _mumu_root_from_path(manager)
 
-    adb = find_adb(_candidate_roots())
+    search_roots = ([info["root"]] if info["root"] else []) + roots
+    adb = find_adb(search_roots)
     if adb:
         info["adb"] = adb
 
-    for root in _candidate_roots():
+    for root in search_roots:
         vms = os.path.join(root, "vms")
         if os.path.isdir(vms):
             for name in sorted(os.listdir(vms)):
                 if not name.endswith("-%d" % selected_index):
                     continue
                 cfg = os.path.join(vms, name, "configs", "vm_config.json")
-                if os.path.exists(cfg):
+                if os.path.exists(cfg) and cfg not in info["vms"]:
                     info["vms"].append(cfg)
 
     for cfg in info["vms"]:
@@ -138,15 +262,24 @@ def discover_mumu():
 
 
 def find_adb(roots):
-    """MuMu's device directory is versioned; do not enumerate Android releases."""
+    """按优先级查找 adb：环境变量 ADB_PATH → MuMu 目录（新版 nx_main / 经典版 shell / nx_device）→ 系统 PATH。"""
+    env_adb = os.environ.get("ADB_PATH")
+    if env_adb and os.path.isfile(env_adb):
+        return env_adb
     for root in roots:
+        if not root:
+            continue
         root = Path(root)
-        candidates = [root / "nx_main/adb.exe", root / "adb.exe"]
+        candidates = [
+            root / "nx_main/adb.exe",
+            root / "shell/adb.exe",
+            root / "adb.exe",
+        ]
         candidates.extend(sorted(root.glob("nx_device/*/shell/adb.exe"), reverse=True))
         for candidate in candidates:
             if candidate.is_file():
                 return str(candidate)
-    return None
+    return shutil.which("adb") or shutil.which("adb.exe")
 
 
 class MuMuGateway:
@@ -330,14 +463,28 @@ class MuMuGateway:
             return False
 
     def _resolve_adb_serial(self):
-        data = json.loads(self.manager("info", "-v", str(self.vm_index)))
-        if isinstance(data, list):
-            data = next(i for i in data if str(i.get("index")) == str(self.vm_index))
-        elif "index" not in data:
-            data = data.get(str(self.vm_index), {})
-        if not data.get("adb_port"):
-            raise RuntimeError("所选模拟器尚未启动或未提供 ADB 端口，请启动该实例")
-        self._adb_serial = "%s:%s" % (data.get("adb_host_ip", "127.0.0.1"), data["adb_port"])
+        if self.manager_path and os.path.exists(self.manager_path):
+            data = json.loads(self.manager("info", "-v", str(self.vm_index)))
+            if isinstance(data, list):
+                data = next(i for i in data if str(i.get("index")) == str(self.vm_index))
+            elif "index" not in data:
+                data = data.get(str(self.vm_index), {})
+            if not data.get("adb_port"):
+                raise RuntimeError("所选模拟器尚未启动或未提供 ADB 端口，请启动该实例")
+            self._adb_serial = "%s:%s" % (data.get("adb_host_ip", "127.0.0.1"), data["adb_port"])
+            return
+        # 未找到 MuMuManager.exe 时，按 MuMu 默认端口规则回退（实例 0=16384, 1=16416, ...）
+        fallback_serial = "127.0.0.1:%d" % (16384 + int(self.vm_index) * 32)
+        if self.adb_path and os.path.exists(self.adb_path):
+            self._adb("connect", fallback_serial)
+            devs = self._adb("devices").stdout or ""
+            if re.search(r"(?m)^%s\s+device\b" % re.escape(fallback_serial), devs):
+                self._adb_serial = fallback_serial
+                return
+        raise RuntimeError(
+            "未找到 MuMuManager.exe 且无法连接默认端口 %s，请用 --mumu-dir 或环境变量 MUMU_HOME 指定 MuMu 安装根目录"
+            % fallback_serial
+        )
 
     def _adb(self, *args):
         return subprocess.run([self.adb_path, *args], capture_output=True, text=True,

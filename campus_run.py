@@ -945,9 +945,13 @@ def main():
     ap.add_argument("--track-coord", default="gcj02", choices=("gcj02", "wgs84", "bd09"),
                     help="跑道坐标文件的坐标系（默认 gcj02；JSON 内含 coord_system 时优先生效）")
     ap.add_argument("--vm-index", type=int, default=None, help="MuMu 模拟器多开实例编号（默认读环境变量 MUMU_VM_INDEX，未设置则为 0）")
+    ap.add_argument("--mumu-dir", default=None, help="手动指定 MuMu 模拟器安装根目录（等价设置环境变量 MUMU_HOME）")
     ap.add_argument("--check", action="store_true", help="仅执行启动前环境与设备特征自检，不启动跑步")
     ap.add_argument("--skip-check", action="store_true", help="跳过启动前环境与设备特征自检")
     args = ap.parse_args()
+
+    if args.mumu_dir:
+        os.environ["MUMU_HOME"] = args.mumu_dir
 
     track_anchors = load_stadium_anchors(args.track_file, coord_system=args.track_coord) if args.track_file else None
     _lock_fh = None if args.check else _acquire_run_lock()
@@ -1012,7 +1016,7 @@ def main():
                 pass
             time.sleep(2)
 
-    client = MuMuLocationClient(vm_index=vm_index, manager_path=manager)
+    client = MuMuLocationClient(vm_index=vm_index, manager_path=manager, adb_path=adb_bin)
     if args.check:
         res = run_preflight_check(client, vm_index=vm_index)
         raise SystemExit(0 if res["ok"] else 1)

@@ -220,6 +220,7 @@ python campus_run.py --pace 6.0 --km 2.05 --cps 2 --auto-start --auto-finish
 | `--auto-start` | `flag` | 开启 | 启动时自动点击 App 首页的“开始乐跑”，并全自动识别跳过各类权限提示弹窗 |
 | `--auto-finish` | `flag` | 开启 | 达标后自动长按结束按钮并确认保存，全程无需人工值守 |
 | `--vm-index` | `int` | `0` | 指定 MuMu 多开实例编号（也可通过环境变量 `MUMU_VM_INDEX` 配置）。新建 Android 12 多开实例时通常为 `1` |
+| `--mumu-dir` | `path` | 自动发现 | 手动指定 MuMu 模拟器安装根目录（等价于环境变量 `MUMU_HOME`；自定义安装路径无法自动扫描时使用） |
 | `--start-lat` / `--start-lon` | `float` | 示例坐标 | 起始点 WGS-84 纬/经度（也可通过 `LEPAO_START_LAT` / `LEPAO_START_LON` 环境变量指定） |
 | `--track-file` | `path` | 无 | 自定义 6 点标准操场跑道 JSON 文件路径（支持任意输入顺序与顺/逆时针，自动归一化主轴方向；巡航和 `--cps 0` 自由跑将全程贴合椭圆） |
 | `--track-coord` | `str` | `gcj02` | `--track-file` 坐标文件的坐标系（`gcj02` / `wgs84` / `bd09`，若 JSON 内指定 `coord_system` 则优先采用） |
