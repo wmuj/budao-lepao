@@ -1,0 +1,19 @@
+{
+  "vm_index": 0,
+  "mumu_dir": null,
+  "pace": 6.0,
+  "km": 2.05,
+  "cps": 2,
+  "start_lat": null,
+  "start_lon": null,
+  "track_file": null,
+  "track_coord": "gcj02",
+  "track_mode": null,
+  "track_loop": null,
+  "fixed_start": null,
+  "offset_north": 0.0,
+  "offset_east": 0.0,
+  "mumu_coord": "bd09",
+  "auto_start": false,
+  "auto_finish": false
+}

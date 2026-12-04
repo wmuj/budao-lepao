@@ -56,3 +56,8 @@ campus.osm
 .env
 config.json
 yunyundong_config.json
+
+# Personal scheduling entry points (keep local)
+run_scheduled.pyw
+run_morning_daily.bat
+run_afternoon_today.bat

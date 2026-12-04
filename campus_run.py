@@ -23,6 +23,7 @@ import argparse
 import json
 import math
 import os
+from pathlib import Path
 import random
 import re
 import subprocess
@@ -51,7 +52,8 @@ from lepao.routes import (                               # noqa: E402
 from lepao.sensors import StepFeeder, cadence_for_speed  # noqa: E402
 
 from campus_state import RunState, read_run_xml          # noqa: E402
-from screen_state import ScreenReader, read_screen_state  # noqa: E402
+from screen_state import (ScreenReader, parse_wm_size, read_screen_state,
+                          scale_box, scale_point)  # noqa: E402
 
 MANAGER = r"D:\Program Files\Netease\MuMu\nx_main\MuMuManager.exe"
 
@@ -65,6 +67,42 @@ CP_ARRIVE_M = 20.0
 CP_DWELL_S = 12.0
 READ_INTERVAL_S = 0.5
 LAST_ERROR = None
+MAX_STATE_AGE_S = 15.0
+
+
+def is_app_activity(top, *activities):
+    """桌面/游戏中心也可能叫 MainActivity，必须同时匹配包名和 Activity。"""
+    return any("com.lptiyu.tanke/" in line and any(name in line for name in activities)
+               for line in top.splitlines())
+
+
+class FinishConfirmation:
+    """只有两个不同的有效观测都达标才能收尾；漏读会中断连续性。"""
+
+    def __init__(self, cp_needed, target_km):
+        self.cp_needed = cp_needed
+        self.target_m = target_km * 1000.0
+        self.count = 0
+        self._last = None
+        self._generation = 0
+
+    def observe(self, st, generation=0):
+        if generation != self._generation:
+            self.count = 0
+            self._generation = generation
+        if st is None:
+            self.count, self._last = 0, None
+            return False
+        if st is self._last:
+            return self.count >= 2
+        self._last = st
+        qualified = (st.punched >= self.cp_needed and st.distance_m >= self.target_m
+                     and math.isfinite(st.distance_m) and st.elapsed_s > 0)
+        self.count = self.count + 1 if qualified else 0
+        return self.count >= 2
+
+    def confirmed_for(self, st):
+        return st is not None and st is self._last and self.count >= 2
 
 
 class StateWatcher(threading.Thread):
@@ -77,11 +115,12 @@ class StateWatcher(threading.Thread):
         self.latest = None
         self.stamp = 0.0
         self.fatal = None
-        self._stop = threading.Event()
+        self.failed_reads = 0
+        self._stop_event = threading.Event()
 
     def run(self):
         misses = 0
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             shot_at = time.monotonic()
             try:
                 st = self.read_fn()
@@ -91,14 +130,17 @@ class StateWatcher(threading.Thread):
             if st is not None:
                 self.latest, self.stamp = st, shot_at
                 misses = 0
+                self.fatal = None
             else:
+                self.latest = None
+                self.failed_reads += 1
                 misses += 1
                 if misses >= 12 and self.fatal:
                     return
-            self._stop.wait(self.interval)
+            self._stop_event.wait(self.interval)
 
     def stop(self):
-        self._stop.set()
+        self._stop_event.set()
 
     def wait_fresh(self, since: float, timeout: float = 10.0):
         end = time.monotonic() + timeout
@@ -108,7 +150,7 @@ class StateWatcher(threading.Thread):
             if self.fatal:
                 raise RuntimeError("界面读取失败：%s" % self.fatal)
             time.sleep(0.2)
-        return self.latest
+        return None
 
 
 class CampusRunner:
@@ -125,6 +167,7 @@ class CampusRunner:
         self.v = self.base_v
         self.target_km = target_km
         self.cp_needed = cp_needed
+        self.finish_confirmation = FinishConfirmation(cp_needed, target_km)
         self.punched = 0
         self.source = source
         self.auto_start = auto_start
@@ -188,7 +231,7 @@ class CampusRunner:
             try:
                 top_lines = [l for l in client.adb_shell("dumpsys", "activity", "activities").splitlines()
                              if "topResumedActivity" in l or "mResumedActivity" in l]
-                already_in_run = any("MapRunActivity" in l for l in top_lines)
+                already_in_run = is_app_activity("\n".join(top_lines), "MapRunActivity")
             except Exception:
                 pass
         if source == "screen" and not already_in_run:
@@ -207,14 +250,21 @@ class CampusRunner:
 
     # ---------- 状态 ----------
     def _read(self):
-        if self.reader is not None:
-            return read_screen_state(self.reader)
-        return read_run_xml(self.c)
+        try:
+            st = read_screen_state(self.reader) if self.reader is not None else read_run_xml(self.c)
+        except Exception:
+            self.finish_confirmation.observe(None)
+            raise
+        # 每次实际读取都参与确认，不能漏掉主循环两次轮询之间的异常/不达标帧。
+        self.finish_confirmation.observe(st)
+        return st
 
     def state(self):
         if self.watcher is not None:
             if self.watcher.fatal:
                 raise RuntimeError("界面读取失败：%s" % self.watcher.fatal)
+            if time.monotonic() - self.watcher.stamp > MAX_STATE_AGE_S:
+                return None
             return self.watcher.latest
         return self._read()
 
@@ -391,16 +441,16 @@ class CampusRunner:
                 self.cruise_left = 100.0
 
     def _punch_signal(self, st: RunState, name: str, cand):
-        """判断是否已过点：目标行变成"待分配"，或目标换成另一个名字，或已打卡数增加，或打卡点距离消失。"""
+        """仅接受明确的打卡/待分配/新目标信号，目标漏识本身不代表打卡成功。"""
         if st is None:
             return False, cand
         if st.punched > self.punched:
             return True, cand
-        if st.pending_m:
+        if st.pending_m is not None:
             return True, cand
         if st.cp_name and st.cp_name != name:
             return (cand == st.cp_name), st.cp_name
-        if st.cp_dist_m is None and not st.cp_name:
+        if "全部打卡完成" in st.point_text:
             return True, cand
         return False, cand
 
@@ -408,16 +458,19 @@ class CampusRunner:
         name, dist = st.cp_name, st.cp_dist_m
         self.log("→ 前往打卡点「%s」，距 %.1f 米" % (name, dist))
         confirm, cand = 0, None
+        last_confirm_state = None
         need_probe = True
         for _ in range(60):
             cur = self.state()
             if cur is None:
                 self.move_for(2.0)
                 continue
-            hit, cand = self._punch_signal(cur, name, cand)
-            confirm = confirm + 1 if hit else 0
+            if cur is not last_confirm_state:
+                hit, cand = self._punch_signal(cur, name, cand)
+                confirm = confirm + 1 if hit else 0
+                last_confirm_state = cur
             if confirm >= 2:
-                self.punched += 1
+                self.punched = max(self.punched + 1, cur.punched)
                 self.log("✔ 打卡成功（%s），累计 %d 个" % (name, self.punched))
                 return True
             if dist is not None and dist <= CP_ARRIVE_M:
@@ -452,16 +505,61 @@ class CampusRunner:
         end = time.monotonic() + CP_DWELL_S
         while time.monotonic() < end:
             cur = self.state()
-            hit, cand = self._punch_signal(cur, name, cand)
-            confirm = confirm + 1 if hit else 0
+            if cur is not last_confirm_state:
+                hit, cand = self._punch_signal(cur, name, cand)
+                confirm = confirm + 1 if hit else 0
+                last_confirm_state = cur
             if confirm >= 2:
-                self.punched += 1
+                self.punched = max(self.punched + 1, cur.punched)
                 self.log("✔ 打卡成功（%s），累计 %d 个" % (name, self.punched))
                 return True
             self.move_for(1.0)
         return False
 
     # ---------- 辅助操作 ----------
+    def _screen_size(self, img=None):
+        if img is not None:
+            return img.size
+        if self.reader is not None and self.reader.screen_size:
+            return self.reader.screen_size
+        return parse_wm_size(self.c.adb_shell("wm", "size"))
+
+    def _tap(self, x, y, img=None):
+        x, y = scale_point(self._screen_size(img), x, y)
+        self.c.adb_shell("input", "tap", str(x), str(y))
+
+    def _long_press(self, x, y, duration_ms, img=None):
+        x, y = scale_point(self._screen_size(img), x, y)
+        self.c.adb_shell("input", "swipe", str(x), str(y), str(x), str(y), str(duration_ms))
+
+    def _ui_text(self, img, box):
+        return " ".join(self.reader._ocr_crop(img, scale_box(img.size, box)))
+
+    def _tap_text(self, labels, fallback, img=None, box=None):
+        center = None
+        if self.reader is not None:
+            try:
+                img = img if img is not None else self.reader.shot()
+                center = self.reader.find_text_center(
+                    img, labels, scale_box(img.size, box) if box else None)
+            except Exception as exc:
+                self.log("按钮 OCR 未能完成，按当前分辨率回退点击：%s" % exc)
+        if center is not None:
+            # 点击结果未知时不能重试另一个坐标，否则可能重复操作已经切换的页面。
+            self.c.adb_shell("input", "tap", *(str(v) for v in center))
+            return True
+        self._tap(*fallback, img=img)
+        return False
+
+    def _raise_if_app_left(self, top=None):
+        top = self._top_activity() if top is None else top
+        if top and "com.lptiyu.tanke" not in top:
+            raise RuntimeError(
+                "步道乐跑已离开前台，可能已闪退回桌面/游戏中心（当前：%s）。"
+                "请排查 MuMu 的 ROOT 开关与 App/Android 版本兼容性，"
+                "运行 python campus_run.py --check 查看环境诊断。" % top.strip()
+            )
+
     def _top_activity(self):
         lines = [l for l in self.c.adb_shell("dumpsys", "activity", "activities").splitlines()
                  if "topResumedActivity" in l or "mResumedActivity" in l]
@@ -492,22 +590,23 @@ class CampusRunner:
             for tick in range(16):
                 time.sleep(1.5)
                 top = self._top_activity()
-                if "MainActivity" in top or "MapRunActivity" in top:
+                if is_app_activity(top, "MainActivity", "MapRunActivity"):
                     time.sleep(1.5)
                     return top
                 # 若掉回桌面或未在前台，说明开屏闪退，立即重试启动
                 if "com.lptiyu.tanke" not in top and tick >= 1:
-                    self.log("检测到步道乐跑启动闪退回桌面，重试第 %d 次…" % (launch_try + 2))
+                    self.log("检测到步道乐跑闪退回桌面/游戏中心；请检查 ROOT 与 App 版本（启动尝试 %d/3）。" % (launch_try + 1))
                     break
                 # 若长时间停留在开屏页（广告），尝试点右上角跳过
-                if "SplashActivity" in top and tick >= 4 and not ad_skipped:
+                if is_app_activity(top, "SplashActivity") and tick >= 4 and not ad_skipped:
                     ad_skipped = True
-                    self.c.adb_shell("input", "tap", "960", "120")
+                    self._tap_text("跳过", (960, 120))
             else:
                 top = self._top_activity()
-                if "MainActivity" in top or "MapRunActivity" in top:
+                if is_app_activity(top, "MainActivity", "MapRunActivity"):
                     return top
-        raise RuntimeError("连续 3 次启动步道乐跑均未进入 MainActivity（当前：%s）" % self._top_activity())
+        self._raise_if_app_left()
+        raise RuntimeError("连续 3 次启动步道乐跑均未进入 MainActivity，请检查 ROOT 与 App 版本（当前：%s）" % self._top_activity())
 
     def _wait_home_ready(self, timeout: float = 25.0) -> bool:
         """等待 MainActivity 首页脱离「加载中...」并渲染出「开始乐跑」按钮。"""
@@ -517,11 +616,11 @@ class CampusRunner:
         end = time.monotonic() + timeout
         logged_loading = False
         while time.monotonic() < end:
-            if "MainActivity" not in self._top_activity():
+            if not is_app_activity(self._top_activity(), "MainActivity"):
                 return False
             try:
                 img = self.reader.shot()
-                home_txt = " ".join(self.reader._ocr_crop(img, (100, 700, 980, 1450)))
+                home_txt = self._ui_text(img, (100, 700, 980, 1450))
                 if "开始乐跑" in home_txt:
                     return True
                 if "加载中" in home_txt and not logged_loading:
@@ -534,11 +633,12 @@ class CampusRunner:
 
     def _check_run_anomaly(self) -> str | None:
         """长时间读不到跑步数据时，检查是否弹出「跑步行为异常」等风控终止提示。"""
+        self._raise_if_app_left()
         if self.reader is None:
             return None
         try:
             img = self.reader.shot()
-            txt = " ".join(self.reader._ocr_crop(img, (60, 450, 1020, 1550)))
+            txt = self._ui_text(img, (60, 450, 1020, 1550))
             if "跑步行为异常" in txt or "行为异常" in txt or "已结束跑步" in txt:
                 return txt
         except Exception:
@@ -548,13 +648,13 @@ class CampusRunner:
     def auto_start_if_needed(self):
         self._ensure_screen_awake()
         top = self._top_activity()
-        if "MapRunActivity" in top:
+        if is_app_activity(top, "MapRunActivity"):
             if self.reader is not None:
                 img = self.reader.shot()
-                btns = " ".join(self.reader._ocr_crop(img, (150, 1740, 950, 1890)))
+                btns = self._ui_text(img, (150, 1740, 950, 1890))
                 if "继续" in btns:
                     self.log("检测到跑步处于暂停状态，点击继续恢复记录…")
-                    self.c.adb_shell("input", "tap", "290", "1813")
+                    self._tap_text("继续", (290, 1813), img, (150, 1740, 950, 1890))
                     time.sleep(1.0)
                     return
                 if "长按暂停" in btns:
@@ -565,156 +665,183 @@ class CampusRunner:
             time.sleep(1.0)
             if self.reader is not None:
                 img = self.reader.shot()
-                dlg = " ".join(self.reader._ocr_crop(img, (350, 1240, 750, 1450)))
+                dlg = self._ui_text(img, (50, 500, 1030, 1700))
                 if "我知道了" in dlg:
-                    self.c.adb_shell("input", "tap", "540", "1349")
+                    self._tap_text("我知道了", (540, 1349), img)
                     time.sleep(1.0)
-            self.c.adb_shell("input", "tap", "559", "1812")
+            self._tap_text(("开始乐跑", "开始"), (559, 1812), box=(150, 1740, 950, 1890))
             time.sleep(1.0)
             return
 
-        if "MainActivity" not in top:
+        if not is_app_activity(top, "MainActivity"):
             self.log("未在乐跑主页面，正在启动步道乐跑 App…")
             top = self._launch_main_activity()
 
-        if "MainActivity" in top:
+        if is_app_activity(top, "MainActivity"):
             self.c.set_wgs84(*self.default_start)
             self.lat, self.lon = self.default_start
             self.log("检测到在乐跑首页，等待首页加载完成…")
-            self._wait_home_ready(timeout=25.0)
-            self.log("首页已就绪，正在自动进入乐跑…")
+            if not self._wait_home_ready(timeout=25.0):
+                self._raise_if_app_left()
+                self.log("首页按钮尚未确认，尝试切换乐跑标签页…")
+            else:
+                self.log("首页已就绪，正在自动进入乐跑…")
             entered = False
             for attempt in range(3):
-                if "MainActivity" not in self._top_activity():
+                if not is_app_activity(self._top_activity(), "MainActivity"):
                     top = self._launch_main_activity()
-                    if "MapRunActivity" in top:
+                    if is_app_activity(top, "MapRunActivity"):
                         entered = True
                         break
                     self._wait_home_ready(timeout=20.0)
                 # 先确保切到「乐跑」标签页，等待按钮就绪后再点击「开始乐跑」
-                self.c.adb_shell("input", "tap", "540", "1833")
+                self._tap_text("乐跑", (540, 1833), box=(50, 1730, 1030, 1900))
                 time.sleep(1.0)
                 self._wait_home_ready(timeout=10.0)
-                self.c.adb_shell("input", "tap", "540", "1209")
+                self._tap_text("开始乐跑", (540, 1209))
                 time.sleep(2.0)
                 if self.reader is not None:
                     img = self.reader.shot()
-                    dlg = " ".join(self.reader._ocr_crop(img, (50, 750, 1030, 1880)))
+                    dlg = self._ui_text(img, (50, 500, 1030, 1880))
                     if "加载中" in dlg and "进入乐跑" not in dlg:
                         time.sleep(2.5)
                         img = self.reader.shot()
-                        dlg = " ".join(self.reader._ocr_crop(img, (50, 750, 1030, 1880)))
+                        dlg = self._ui_text(img, (50, 500, 1030, 1880))
                     if "暂不开启" in dlg or "必要权限" in dlg or "重要提示" in dlg:
                         self.log("检测到权限提示弹窗，自动点击「暂不开启继续跑步」…")
                         if "重要提示" in dlg:
-                            self.c.adb_shell("input", "tap", "540", "1320")
+                            self._tap_text("暂不开启", (540, 1320), img)
                         else:
-                            self.c.adb_shell("input", "tap", "540", "1525")
+                            self._tap_text("暂不开启", (540, 1525), img)
                         time.sleep(1.2)
                         img = self.reader.shot()
-                        dlg = " ".join(self.reader._ocr_crop(img, (50, 750, 1030, 1880)))
+                        dlg = self._ui_text(img, (50, 500, 1030, 1880))
                         if "暂不开启" in dlg or "重要提示" in dlg:
-                            self.c.adb_shell("input", "tap", "540", "1320")
+                            self._tap_text("暂不开启", (540, 1320), img)
                             time.sleep(1.2)
                             img = self.reader.shot()
-                            dlg = " ".join(self.reader._ocr_crop(img, (50, 750, 1030, 1880)))
+                            dlg = self._ui_text(img, (50, 500, 1030, 1880))
 
                     if "进入乐跑" in dlg:
-                        self.c.adb_shell("input", "tap", "690", "1775")
+                        self._tap_text("进入乐跑", (690, 1775), img)
                     elif "自由跑" in dlg:
                         if self.cp_needed == 0:
-                            self.c.adb_shell("input", "tap", "735", "1165")
+                            self._tap_text(("确定", "继续"), (735, 1165), img)
                         else:
-                            self.c.adb_shell("input", "tap", "344", "1165")
+                            self._tap_text("取消", (344, 1165), img)
                             raise RuntimeError("当前不在学校规定锻炼时段（弹窗为自由跑），停止自动起跑")
                     elif "发现新版本" in dlg or "立即更新" in dlg or "版本更新" in dlg:
                         raise RuntimeError("检测到 App 版本更新弹窗（%s），请使用官方 v4.3.1 版本" % dlg[:80])
                     elif attempt < 2:
+                        self._raise_if_app_left()
                         self.log("未检测到「进入乐跑」弹窗（当前OCR：%s），尝试返回消除遮挡后重试…" % (dlg[:60] or "空"))
                         self.c.adb_shell("input", "keyevent", "4")
                         time.sleep(1.5)
                         continue
                     else:
+                        self._raise_if_app_left()
                         raise RuntimeError("未能触发「进入乐跑」弹窗，当前可能被弹窗/公告遮挡（OCR：%s）" % (dlg[:80] or "空"))
                 else:
-                    self.c.adb_shell("input", "tap", "690", "1775")
+                    self._tap(690, 1775)
                 # 等待 MapRunActivity 加载完成
                 for _ in range(10):
                     time.sleep(1.0)
-                    if "MapRunActivity" in self._top_activity():
+                    if is_app_activity(self._top_activity(), "MapRunActivity"):
                         entered = True
                         break
                 if entered:
                     break
+                self._raise_if_app_left()
                 if attempt < 2:
                     self.log("未成功进入跑步页，返回重试一次…")
                     self.c.adb_shell("input", "keyevent", "4")
                     time.sleep(1.5)
             if not entered:
+                self._raise_if_app_left()
                 raise RuntimeError("点击后未能进入 MapRunActivity 跑步页")
             time.sleep(1.5)
             self._settle_start_gps(self.default_start, timeout=6.0)
             if self.reader is not None:
                 img = self.reader.shot()
-                dlg = " ".join(self.reader._ocr_crop(img, (350, 1240, 750, 1450)))
+                dlg = self._ui_text(img, (50, 500, 1030, 1700))
                 if "我知道了" in dlg:
-                    self.c.adb_shell("input", "tap", "540", "1349")
+                    self._tap_text("我知道了", (540, 1349), img)
                     time.sleep(1.0)
-            self.c.adb_shell("input", "tap", "559", "1812")
+            self._tap_text(("开始乐跑", "开始"), (559, 1812), box=(150, 1740, 950, 1890))
             time.sleep(1.0)
 
     def auto_finish_record(self):
         self.log("正在自动长按结束跑步并保存…")
         try:
             for _ in range(2):
-                self.c.adb_shell("input", "swipe", "559", "1812", "559", "1812", "2500")
+                self._long_press(559, 1812, 2500)
                 time.sleep(1.5)
                 if self.reader is None:
                     break
                 img = self.reader.shot()
-                btns = " ".join(self.reader._ocr_crop(img, (50, 1730, 1030, 1900)))
+                btns = self._ui_text(img, (50, 1730, 1030, 1900))
                 if "继续" in btns or "结束" in btns:
                     break
 
             for _ in range(2):
-                self.c.adb_shell("input", "swipe", "792", "1812", "792", "1812", "2600")
+                self._long_press(792, 1812, 2600)
                 time.sleep(2.0)
-                if "MapRunActivity" not in self._top_activity():
+                top = self._top_activity()
+                self._raise_if_app_left(top)
+                if not is_app_activity(top, "MapRunActivity"):
                     break
                 if self.reader is not None:
                     img = self.reader.shot()
-                    dlg = " ".join(self.reader._ocr_crop(img, (150, 800, 950, 1300)))
+                    dlg = self._ui_text(img, (150, 800, 950, 1300))
                     if "结束" in dlg or "确定" in dlg:
-                        self.c.adb_shell("input", "tap", "735", "1165")
+                        self._tap_text("确定", (735, 1165), img)
                         time.sleep(3.0)
                         break
-                    btns = " ".join(self.reader._ocr_crop(img, (50, 1730, 1030, 1900)))
+                    btns = self._ui_text(img, (50, 1730, 1030, 1900))
                     if "结束" not in btns and "继续" not in btns:
                         break
             else:
                 time.sleep(2.0)
+            top = self._top_activity()
+            self._raise_if_app_left(top)
+            if not top or is_app_activity(top, "MapRunActivity"):
+                raise RuntimeError("尚未确认退出跑步页，请在 App 检查结束按钮与保存状态")
             try:
                 if self.reader is not None:
                     self.reader.shot().save(os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_run_finish.png"))
             except Exception:
                 pass
-            self.log("已保存本次成绩！")
+            self.log("已退出跑步页，请在 App 成绩页面核对保存结果。")
+            return True
         except Exception as exc:
             self.log("自动结束失败，请手动在手机上长按结束：%s" % exc)
+            return False
 
     # ---------- 主循环 ----------
     def run(self):
+        try:
+            self._run()
+        finally:
+            self.feeder.stop()
+            if self.watcher is not None:
+                self.watcher.stop()
+
+    def _run(self):
         if self.auto_start:
             self.auto_start_if_needed()
         if self.watcher is not None:
             self.watcher.start()
         self.log("等待 App 开始记录（请在乐跑点「开始乐跑」）…")
+        next_diagnostic = time.monotonic() + 12.0
         while True:
             st = self.state()
             if st is not None and st.elapsed_s >= 1:
                 break
             if self.watcher is not None and self.watcher.fatal:
                 raise RuntimeError("界面读取失败：%s" % self.watcher.fatal)
+            if time.monotonic() >= next_diagnostic:
+                self._check_run_anomaly()
+                next_diagnostic = time.monotonic() + 12.0
             time.sleep(0.5)
 
         self.log("记录已开始：%s" % st)
@@ -727,6 +854,7 @@ class CampusRunner:
         try:
             while True:
                 st = self.state()
+                confirmed = self.finish_confirmation.confirmed_for(st)
                 if st is None:
                     now = time.monotonic()
                     if none_since is None:
@@ -750,7 +878,7 @@ class CampusRunner:
                     if self.go_to_checkpoint(st):
                         continue
 
-                if self.punched >= self.cp_needed and st.distance_m >= self.target_km * 1000:
+                if confirmed:
                     pace = st.avg_pace_s
                     if pace is not None:
                         if pace > PACE_MAX_S - 30:  # 大于 7'30"/km，偏慢
@@ -766,8 +894,8 @@ class CampusRunner:
                     self.log("✔ 打卡点数已满 (%d/%d)、里程达标 (%.2fkm)、平均配速在合格区间！" % (
                         self.punched, self.cp_needed, st.distance_m / 1000.0))
                     break
-                if st.distance_m >= 9.9 * 1000:
-                    break
+                if st.distance_m >= max(9900, self.target_km * 1000 + 100):
+                    raise RuntimeError("已到里程上限但尚未连续两次确认打卡与里程达标，停止自动控制，请在 App 核对记录。")
 
                 self.log(str(st))
                 self.cruise(8.0)
@@ -853,6 +981,24 @@ def run_preflight_check(client, vm_index: int = 0, log=lambda s: print(s, flush=
             return client.adb_shell(*cmd_args).strip()
         except Exception:
             return ""
+
+    try:
+        width, height = parse_wm_size(_safe_shell("wm", "size"))
+        info["screen_size"] = (width, height)
+        info["portrait"] = height > width
+        if height <= width:
+            errors.append(f"当前屏幕为横屏或方屏 {width}×{height}，请将 MuMu 切换为手机竖屏后重试。")
+        elif not 1.4 <= height / width <= 2.5:
+            warnings.append(f"屏幕比例异常 {width}×{height}（高宽比 {height / width:.2f}），"
+                            "请检查页面是否完整显示；建议采用 720×1280、1080×1920 或 1080×2340 竖屏。")
+        # wm size 描述的是自然/覆盖尺寸；运行时旋转还需读取显示方向。
+        display = _safe_shell("dumpsys", "input")
+        rotation = re.search(r"SurfaceOrientation:\s*([0-3])", display)
+        if rotation and int(rotation[1]) % 2 and height > width:
+            info["portrait"] = False
+            errors.append("屏幕当前已旋转为横屏（SurfaceOrientation），请关闭自动旋转并恢复竖屏。")
+    except ValueError:
+        errors.append("无法读取屏幕分辨率（adb shell wm size），请检查模拟器连接和屏幕设置。")
 
     sdk_raw = _safe_shell("getprop", "ro.build.version.sdk")
     sdk = int(sdk_raw) if sdk_raw.isdigit() else None
@@ -953,6 +1099,8 @@ def run_preflight_check(client, vm_index: int = 0, log=lambda s: print(s, flush=
         f"[自检] 实例 #{vm_index} | Android {release or '?'} (API {sdk or '?'}) | "
         f"步道乐跑 {app_ver or '未安装'} (code={app_code or '?'})"
     )
+    if info.get("screen_size"):
+        log("[自检] 屏幕：%d×%d | %s" % (*info["screen_size"], "竖屏" if info["portrait"] else "横屏/方屏"))
     log(
         f"[自检] 机型: {brand or '?'} {model or '?'} | ROOT: {'是' if info['root_detected'] else '否'} | "
         f"Mock定位: {'是' if info['mock_location_active'] else '否'} | "
@@ -968,13 +1116,17 @@ def run_preflight_check(client, vm_index: int = 0, log=lambda s: print(s, flush=
     return {"ok": len(errors) == 0, "warnings": warnings, "errors": errors, "info": info}
 
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser(description="校园定向打卡 + 配速闭环")
+    ap.add_argument("--config", help="读取 JSON 配置；默认读取当前目录的 config.json，CLI 优先")
+    ap.add_argument("--init-config", action="store_true", help="交互生成本地配置后退出，不启动模拟器")
     ap.add_argument("--pace", type=float, default=6.0, help="目标平均配速，分钟/公里（默认 6.0）")
     ap.add_argument("--km", type=float, default=2.05, help="目标里程（默认 2.05）")
     ap.add_argument("--cps", type=int, default=2, help="需要完成的打卡点数（默认 2）")
-    ap.add_argument("--auto-start", action="store_true", help="若在首页则自动点击开始乐跑")
-    ap.add_argument("--auto-finish", action="store_true", help="达标后自动长按结束并保存")
+    ap.add_argument("--auto-start", action=argparse.BooleanOptionalAction, default=False,
+                    help="若在首页则自动点击开始乐跑（--no-auto-start 可覆盖配置）")
+    ap.add_argument("--auto-finish", action=argparse.BooleanOptionalAction, default=False,
+                    help="达标后自动长按结束并保存（--no-auto-finish 可覆盖配置）")
     ap.add_argument("--start-lat", type=float, default=None, help="起始点纬度（WGS-84，默认读环境变量 LEPAO_START_LAT 或内置示例）")
     ap.add_argument("--start-lon", type=float, default=None, help="起始点经度（WGS-84，默认读环境变量 LEPAO_START_LON 或内置示例）")
     ap.add_argument("--track-file", default=None, help="自定义轨迹 JSON 文件路径（支持 6 点标准操场或沿马路任意点数折线）")
@@ -984,7 +1136,7 @@ def main():
                     help="轨迹模式：stadium=标准 6 点操场椭圆，polyline=严格沿马路/自定义点序（不拟合椭圆）")
     ap.add_argument("--track-loop", default=None, choices=("closed", "back_and_forth"),
                     help="polyline 模式循环方式：closed=首尾闭合环形，back_and_forth=沿单条马路往返折返")
-    ap.add_argument("--fixed-start", action="store_true",
+    ap.add_argument("--fixed-start", action=argparse.BooleanOptionalAction, default=None,
                     help="固定从起跑点（track.json 第 1 点）开始，不再每次随机选起点（polyline 模式默认已开启）")
     ap.add_argument("--offset-north", type=float, default=0.0, help="定位微调：向北偏移米数（负数为向南，默认 0）")
     ap.add_argument("--offset-east", type=float, default=0.0, help="定位微调：向东偏移米数（负数为向西，默认 0）")
@@ -994,7 +1146,114 @@ def main():
     ap.add_argument("--mumu-dir", default=None, help="手动指定 MuMu 模拟器安装根目录（等价设置环境变量 MUMU_HOME）")
     ap.add_argument("--check", action="store_true", help="仅执行启动前环境与设备特征自检，不启动跑步")
     ap.add_argument("--skip-check", action="store_true", help="跳过启动前环境与设备特征自检")
-    args = ap.parse_args()
+    return ap
+
+
+def _validate_config(data, parser, config_path):
+    if not isinstance(data, dict):
+        parser.error("配置文件顶层必须是 JSON 对象")
+    actions = {a.dest: a for a in parser._actions
+               if a.dest not in ("help", "config", "init_config", "check", "skip_check")}
+    for key, value in data.items():
+        if key not in actions:
+            parser.error("未知配置项：%s" % key)
+        action = actions[key]
+        if value is None and action.default is None:
+            continue
+        if isinstance(action, argparse.BooleanOptionalAction):
+            valid = type(value) is bool
+        elif action.type is int:
+            valid = type(value) is int
+        elif action.type is float:
+            valid = type(value) in (int, float) and math.isfinite(value)
+        else:
+            valid = isinstance(value, str) and bool(value.strip())
+        if not valid or (action.choices is not None and value not in action.choices):
+            parser.error("配置项 %s 的类型或取值无效：%r" % (key, value))
+        if key in ("track_file", "mumu_dir") and value:
+            path = Path(value).expanduser()
+            data[key] = str(path if path.is_absolute() else config_path.parent / path)
+    return data
+
+
+def parse_args(argv=None):
+    parser = build_parser()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--help" in argv or "-h" in argv:
+        return parser.parse_args(argv)
+    locator = argparse.ArgumentParser(add_help=False)
+    locator.add_argument("--config")
+    locator.add_argument("--init-config", action="store_true")
+    location, _ = locator.parse_known_args(argv)
+    path = Path(location.config or "config.json").resolve()
+    if not location.init_config and (location.config is not None or path.exists()):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, ValueError) as exc:
+            parser.error("无法读取配置 %s：%s" % (path, exc))
+        parser.set_defaults(**_validate_config(data, parser, path))
+    args = parser.parse_args(argv)
+    for key in ("pace", "km"):
+        value = getattr(args, key)
+        if not math.isfinite(value) or value <= 0:
+            parser.error("--%s 必须为有限正数" % key)
+    for key in ("vm_index", "cps"):
+        value = getattr(args, key)
+        if value is not None and value < 0:
+            parser.error("--%s 不能为负数" % key.replace("_", "-"))
+    for key in ("start_lat", "start_lon", "offset_north", "offset_east"):
+        value = getattr(args, key)
+        if value is not None and not math.isfinite(value):
+            parser.error("--%s 必须为有限数值" % key.replace("_", "-"))
+    if args.start_lat is not None and not -90 <= args.start_lat <= 90:
+        parser.error("纬度必须在 -90～90 之间，请检查经纬度是否填反（先纬度，后经度）")
+    if args.start_lon is not None and not -180 <= args.start_lon <= 180:
+        parser.error("经度必须在 -180～180 之间")
+    return args
+
+
+def init_config(path="config.json", input_fn=input, log=print):
+    """交互创建本地配置，使用独占写入以保护已有个人参数。"""
+    target = Path(path).resolve()
+    if target.exists():
+        raise ValueError("配置已存在：%s；请编辑此文件或用 --config 指定新路径。" % target)
+    data = json.loads(Path(_ROOT, "config.example.json").read_text(encoding="utf-8"))
+    prompts = [
+        ("vm_index", "MuMu 实例编号", int),
+        ("mumu_dir", "MuMu 安装目录（回车自动发现）", str),
+        ("pace", "配速（分钟/公里）", float),
+        ("km", "目标公里数", float),
+        ("cps", "打卡点数（纯轨迹跑填 0）", int),
+        ("track_file", "轨迹 JSON 路径（回车使用起点坐标）", str),
+    ]
+    for key, label, cast in prompts:
+        answer = input_fn("%s [%s]：" % (label, data[key] if data[key] is not None else "")).strip()
+        if answer:
+            data[key] = cast(answer)
+    if not data["track_file"]:
+        for key, label in (("start_lat", "起点纬度 WGS-84"), ("start_lon", "起点经度 WGS-84")):
+            data[key] = float(input_fn("%s：" % label).strip())
+    parser = build_parser()
+    validated = _validate_config(dict(data), parser, target)
+    # 同时使用 CLI 的范围校验；此时尚未写入文件，也未接触模拟器。
+    validation_args = []
+    for key in ("vm_index", "pace", "km", "cps", "start_lat", "start_lon"):
+        if validated[key] is not None:
+            validation_args.extend(["--" + key.replace("_", "-"), str(validated[key])])
+    parse_args(["--init-config", *validation_args])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("x", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    log("已创建 %s。先运行 python campus_run.py --config \"%s\" --check。" % (target, target))
+    return target
+
+
+def main():
+    args = parse_args()
+    if args.init_config:
+        init_config(args.config or "config.json")
+        return
 
     if args.mumu_dir:
         os.environ["MUMU_HOME"] = args.mumu_dir
@@ -1004,7 +1263,7 @@ def main():
         coord_system=args.track_coord,
         mode=args.track_mode,
         loop=args.track_loop,
-        fixed_start=True if args.fixed_start else None,
+        fixed_start=args.fixed_start,
     ) if args.track_file else None
     _lock_fh = None if args.check else _acquire_run_lock()
 
@@ -1087,7 +1346,7 @@ def main():
                           auto_start=args.auto_start, auto_finish=args.auto_finish,
                           start_lat=args.start_lat, start_lon=args.start_lon,
                           adb_serial=serial, track_config=track_cfg,
-                          fixed_start=True if args.fixed_start else None)
+                          fixed_start=args.fixed_start)
     try:
         runner.run()
     except KeyboardInterrupt:

@@ -1,38 +1,148 @@
 # -*- coding: utf-8 -*-
-"""跑步页状态读取（截图 OCR 版）。
-
-跑步页的计时器每秒刷新，`uiautomator dump` 会因等不到 idle 被系统杀掉（实测 rc=137），
-因此改用 `exec-out screencap` + 离线 OCR（RapidOCR）识别固定区域：
-  * 顶部面板：里程、用时
-  * 底部打卡行：打卡点名称、距你多少米 / 待分配还剩多少米
-
-一次完整读取约 3~5 s，放在后台线程里跑，不阻塞 1 Hz 的定位下发。
-"""
+"""跑步页截图 OCR：按屏幕比例裁剪、合并同行文字并校验仪表盘读数。"""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import io
-import os
+import math
 import re
 import subprocess
-import sys
 import threading
 import time
+import unicodedata
 
 from PIL import Image
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "assistant", "src"))
+from lepao.mumu import discover_mumu
+from campus_state import RunState
 
-from lepao.mumu import discover_mumu  # noqa: E402
-
-from campus_state import RunState  # noqa: E402
-
-# 1080x1920 下的固定区域
-CROP_STATS = (100, 110, 900, 440)
-CROP_POINT = (60, 1568, 1060, 1715)
-
+# 比例区域包含右侧「已打卡」及最多五行目标，底部避开「长按暂停」。
+CROP_STATS = (0.04, 0.055, 0.96, 0.30)
+CROP_POINT = (0.04, 0.66, 0.98, 0.91)
 _OCR = None
 _OCR_LOCK = threading.Lock()
+_NUMBER = r"\d+(?:\.\d+)?"
+_PENDING = re.compile(r"再跑\s*(" + _NUMBER + r")\s*(?:米|m)", re.I)
+
+
+def relative_box(size, ratios):
+    """把比例区域转换为当前截屏上的像素区域。"""
+    w, h = size
+    left, top, right, bottom = ratios
+    return (max(0, round(w * left)), max(0, round(h * top)),
+            min(w, round(w * right)), min(h, round(h * bottom)))
+
+
+def scale_point(size, x, y):
+    """旧版 1080×1920 点击位置的统一兼容入口。"""
+    w, h = size
+    return (min(w - 1, max(0, round(x * w / 1080))),
+            min(h - 1, max(0, round(y * h / 1920))))
+
+
+def scale_box(size, box):
+    return relative_box(size, (box[0] / 1080, box[1] / 1920,
+                               box[2] / 1080, box[3] / 1920))
+
+
+def parse_wm_size(text):
+    """wm size 同时返回 Physical/Override 时，以实际生效的 Override 为准。"""
+    matches = re.findall(r"(?:Physical|Override) size:\s*(\d+)\s*x\s*(\d+)", text, re.I)
+    if not matches:
+        matches = re.findall(r"^\s*(\d+)\s*x\s*(\d+)\s*$", text, re.M)
+    if matches:
+        w, h = map(int, matches[-1])
+        if w > 0 and h > 0:
+            return w, h
+    raise ValueError("无法解析 wm size 的屏幕分辨率")
+
+
+def _text(text):
+    return unicodedata.normalize("NFKC", str(text)).strip()
+
+
+@dataclass(frozen=True)
+class OCRBox:
+    text: str
+    box: tuple[float, float, float, float]
+    score: float = 1.0
+
+    @property
+    def center(self):
+        x1, y1, x2, y2 = self.box
+        return (x1 + x2) / 2, (y1 + y2) / 2
+
+    @property
+    def height(self):
+        return self.box[3] - self.box[1]
+
+
+def ocr_boxes(results, origin=(0, 0)):
+    """保留 RapidOCR (bbox, text, score) 的几何信息，坐标还原到完整截图。"""
+    boxes = []
+    for bbox, text, score in results or []:
+        try:
+            score = float(score)
+            xs, ys = [float(p[0]) for p in bbox], [float(p[1]) for p in bbox]
+            if (not xs or not all(math.isfinite(v) for v in xs + ys + [score])
+                    or score < 0.5 or not str(text).strip()):
+                continue
+            rect = (min(xs) + origin[0], min(ys) + origin[1],
+                    max(xs) + origin[0], max(ys) + origin[1])
+            if rect[2] > rect[0] and rect[3] > rect[1]:
+                boxes.append(OCRBox(_text(text), rect, score))
+        except (TypeError, ValueError, IndexError):
+            continue
+    return boxes
+
+
+def cluster_rows(boxes):
+    """以 y 中心和文字高度聚类；行内按 x 排序，避免 OCR 返回顺序影响目标解析。"""
+    rows = []
+    for box in sorted(boxes, key=lambda b: (b.center[1], b.center[0])):
+        candidates = []
+        for row in rows:
+            cy = sum(b.center[1] for b in row) / len(row)
+            height = min(b.height for b in row)
+            delta = abs(box.center[1] - cy)
+            if delta <= 0.55 * min(height, box.height):
+                candidates.append((delta, row))
+        if candidates:
+            min(candidates, key=lambda c: c[0])[1].append(box)
+        else:
+            rows.append([box])
+    merged = []
+    for row in rows:
+        row.sort(key=lambda b: b.box[0])
+        merged.append(OCRBox("".join(b.text for b in row),
+                             (min(b.box[0] for b in row), min(b.box[1] for b in row),
+                              max(b.box[2] for b in row), max(b.box[3] for b in row)),
+                             min(b.score for b in row)))
+    return sorted(merged, key=lambda b: b.center[1])
+
+
+def parse_punched(boxes, size):
+    """只接受「已打卡」标签内的整数或与该标签同列的 0～9，避免把点名数字当数量。"""
+    for box in boxes:
+        s = re.sub(r"\s+", "", box.text)
+        m = re.fullmatch(r"(?:已打卡[:：]?([0-9])(?:个)?|([0-9])(?:个)?已打卡)", s)
+        if m and box.score >= 0.65:
+            return int(m[1] or m[2])
+    for label in boxes:
+        if re.sub(r"\s+", "", label.text) not in ("已打卡", "已打卡(个)"):
+            continue
+        candidates = []
+        for box in boxes:
+            if not re.fullmatch(r"[0-9]", box.text) or box.score < 0.65:
+                continue
+            dx = abs(box.center[0] - label.center[0])
+            dy = label.center[1] - box.center[1]
+            if (dx <= max((label.box[2] - label.box[0]) * 0.65, size[0] * 0.035)
+                    and 0 < dy <= size[1] * 0.12):
+                candidates.append((dy + dx, int(box.text)))
+        if candidates:
+            return min(candidates)[1]
+    return None
 
 
 def _ocr():
@@ -45,11 +155,15 @@ def _ocr():
 
 class ScreenReader:
     def __init__(self, adb_path: str | None = None, serial: str | None = None):
-        disc = discover_mumu()
+        disc = discover_mumu() if not adb_path else {}
         self.adb = adb_path or disc.get("adb")
         self.serial = serial or "127.0.0.1:16384"
         self._last_dist_m = 0.0
         self._last_elapsed_s = 0
+        self._last_valid_at = None
+        self.stats_valid = False
+        self.stats_punched = None
+        self.screen_size = None
         if not self.adb:
             raise RuntimeError("未找到 adb")
 
@@ -67,44 +181,138 @@ class ScreenReader:
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if not out.stdout:
             raise RuntimeError("截图失败")
-        return Image.open(io.BytesIO(out.stdout)).convert("RGB")
+        img = Image.open(io.BytesIO(out.stdout)).convert("RGB")
+        self.screen_size = img.size
+        return img
+
+    def _ocr_boxes(self, img: Image.Image, box=None, *, normalize_size=None):
+        box = box or (0, 0, *img.size)
+        crop = img.crop(box)
+        if normalize_size:
+            crop = crop.resize(normalize_size)
+        with _OCR_LOCK:
+            res, _ = _ocr()(crop)
+        sx, sy = (box[2] - box[0]) / crop.width, (box[3] - box[1]) / crop.height
+        return [OCRBox(b.text, (box[0] + b.box[0] * sx, box[1] + b.box[1] * sy,
+                                box[0] + b.box[2] * sx, box[1] + b.box[3] * sy), b.score)
+                for b in ocr_boxes(res)]
 
     def _ocr_crop(self, img: Image.Image, box) -> list[str]:
-        with _OCR_LOCK:
-            res, _ = _ocr()(img.crop(box))
-        return [t for _, t, _ in (res or [])]
+        """保留旧调用方式：传入像素区域，返回文本列表。"""
+        return [b.text for b in self._ocr_boxes(img, box)]
+
+    def find_text_center(self, img, texts, box=None):
+        """按钮优先精确匹配，拆框时再用同行合并结果；返回完整截图坐标。"""
+        labels = (texts,) if isinstance(texts, str) else tuple(texts)
+        boxes = self._ocr_boxes(img, box)
+        candidates = boxes + cluster_rows(boxes)
+        for exact in (True, False):
+            for label in labels:
+                label = re.sub(r"\s+", "", _text(label))
+                hits = [b for b in candidates if
+                        (re.sub(r"\s+", "", b.text) == label if exact else
+                         label in re.sub(r"\s+", "", b.text))]
+                if hits:
+                    best = min(hits, key=lambda b: (len(b.text), -b.score))
+                    return tuple(round(v) for v in best.center)
+        return None
 
     def stats(self, img=None):
-        img = img or self.shot()
-        texts = self._ocr_crop(img, CROP_STATS)
+        """仍返回 (米数, 秒数)；本帧有效性和顶部打卡数单独保存在属性中。"""
+        img = img if img is not None else self.shot()
+        now = time.monotonic()
+        boxes = self._ocr_boxes(img, relative_box(img.size, CROP_STATS))
+        self.stats_punched = parse_punched(boxes, img.size)
+        if self.stats_punched is None:
+            # 全面板检测有时漏掉窄的单个数字（尤其 0/1）；按标签位置再读一次数字小窗。
+            for label in boxes:
+                if re.sub(r"\s+", "", label.text) not in ("已打卡", "已打卡(个)"):
+                    continue
+                half_width = max((label.box[2] - label.box[0]) * 0.75, img.width * 0.07)
+                top = max(0, round(label.box[1] - max(label.height * 3.15, img.height * 0.065)))
+                box = (max(0, round(label.center[0] - half_width)), top,
+                       min(img.width, round(label.center[0] + half_width)), round(label.box[1]))
+                digits = self._ocr_boxes(img, box, normalize_size=(160, 128))
+                self.stats_punched = parse_punched(boxes + digits, img.size)
+                break
         distance_m = elapsed_s = None
-        for t in texts:
-            s = t.replace(" ", "")
-            if distance_m is None and re.fullmatch(r"\d+\.\d{2}", s):
-                distance_m = float(s) * 1000.0
-            elif elapsed_s is None and re.fullmatch(r"\d{2}:\d{2}:\d{2}", s):
-                h, m, sec = s.split(":")
-                elapsed_s = int(h) * 3600 + int(m) * 60 + int(sec)
-        if distance_m is not None:
+        for box in boxes:
+            s = re.sub(r"\s+", "", box.text)
+            m = re.fullmatch(r"(\d+\.\d{2})(?:公里|km)?", s, re.I)
+            if distance_m is None and m:
+                distance_m = float(m[1]) * 1000.0
+            m = re.fullmatch(r"(\d{1,2}):([0-5]\d):([0-5]\d)", s)
+            if elapsed_s is None and m:
+                elapsed_s = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
+        self.stats_valid = distance_m is not None and elapsed_s is not None
+        if self.stats_valid and self._last_valid_at is not None:
+            # 必须用单调时钟，OCR 用时本身也可能有尖峰，不能用它放宽里程阈值。
+            dt = max(0.0, now - self._last_valid_at)
+            self.stats_valid = (
+                -10.01 <= distance_m - self._last_dist_m <= max(60.0, 5.5 * dt + 30.0)
+                and -1 <= elapsed_s - self._last_elapsed_s <= max(10.0, dt + 5.0)
+            )
+        if self.stats_valid:
             self._last_dist_m = max(self._last_dist_m, distance_m)
-        if elapsed_s is not None:
             self._last_elapsed_s = max(self._last_elapsed_s, elapsed_s)
-        return (distance_m if distance_m is not None else self._last_dist_m,
-                elapsed_s if elapsed_s is not None else self._last_elapsed_s)
+            self._last_valid_at = now
+        return self._last_dist_m, self._last_elapsed_s
+
+    @staticmethod
+    def _green_check(img, row):
+        """只在文字行左侧窄区域寻找紧凑绿勾，排除文字本身、地图和底部按钮。"""
+        w, h = img.size
+        left = round(w * 0.04)
+        right = min(round(row.box[0]), round(w * 0.16))
+        cy = row.center[1]
+        half = max(row.height * 0.85, w * 0.018)
+        top, bottom = max(round(h * 0.66), round(cy - half)), min(round(h * 0.91), round(cy + half))
+        if right <= left or bottom <= top:
+            return False
+        region = img.crop((left, top, right, bottom)).convert("RGB")
+        # 统一采样尺寸后做连通域检查，开销与截图分辨率无关。
+        factor = min(1.0, 540 / w)
+        region = region.resize((max(1, round(region.width * factor)),
+                                max(1, round(region.height * factor))))
+        rw, rh = region.size
+        green = {(x, y) for y in range(rh) for x in range(rw)
+                 if (lambda r, g, b: g > 75 and g - r > 30 and g - b > 12)(*region.getpixel((x, y)))}
+        while green:
+            seed = green.pop()
+            stack, component = [seed], [seed]
+            while stack:
+                x, y = stack.pop()
+                for neighbor in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                    if neighbor in green:
+                        green.remove(neighbor)
+                        stack.append(neighbor)
+                        component.append(neighbor)
+            xs, ys = zip(*component)
+            cw, ch = max(xs) - min(xs) + 1, max(ys) - min(ys) + 1
+            icon_scale = w * factor
+            if (len(component) >= 8 and 0.008 * icon_scale <= min(cw, ch)
+                    and max(cw, ch) <= 0.055 * icon_scale and 0.5 <= cw / ch <= 2.0):
+                return True
+        return False
 
     def point_info(self, img=None):
-        img = img or self.shot()
-        texts = self._ocr_crop(img, CROP_POINT)
-        punched = sum(1 for t in texts if t.strip() == "已打卡")
-        best = None
-        for t in texts:
-            if "距你" in t:
-                name, cp_dist, pending = parse_point(t)
-                return name, cp_dist, pending, punched
-            if "再跑" in t and best is None:
-                best = t
-        name, cp_dist, pending = parse_point(best or "")
-        return name, cp_dist, pending, punched
+        img = img if img is not None else self.shot()
+        rows = cluster_rows(self._ocr_boxes(img, relative_box(img.size, CROP_POINT)))
+        punched, target, pending_target = 0, None, None
+        for row in rows:
+            text = row.text
+            name, cp_dist, pending = parse_point(text)
+            complete = ("已打卡" in text or bool(re.match(r"^[✓✔√☑]", text))) and "未打卡" not in text
+            if (not complete and cp_dist is None and pending is None
+                    and not any(word in text for word in ("定向打卡", "打卡点", "未打卡", "数据来源"))):
+                complete = self._green_check(img, row)
+            if complete:
+                punched += 1
+            elif cp_dist is not None and name and target is None:
+                target = (name, cp_dist, None)
+            elif pending is not None and pending_target is None:
+                pending_target = ("", None, pending)
+        return (*(target or pending_target or ("", None, None)), min(punched, 5))
 
     def point(self, img=None):
         name, cp_dist, pending, _ = self.point_info(img)
@@ -112,21 +320,17 @@ class ScreenReader:
 
 
 def parse_point(text: str):
-    """返回 (名称, 距你米数, 待分配剩余米数)。
-
-    田径场 西北角（距你26.43米)  -> ("田径场 西北角", 26.43, None)
-    待分配(再跑116米后分配打卡点) -> ("", None, 116.0)
-    """
-    text = re.sub(r"\s+", " ", text or "").strip()
-    if not text:
-        return "", None, None
-    m = re.search(r"再跑\s*([\d.]+)\s*米", text)
+    """保留点名中的括号，仅去掉最后的距离部分；兼容全半角与拆框空格。"""
+    text = _text(text or "")
+    m = re.search(r"(?:距离[你您]?|距[你您])\s*(" + _NUMBER + r")\s*(?:米|m)(?![a-z])", text, re.I)
     if m:
-        return "", None, float(m.group(1))
-    m = re.search(r"(?:距你|距离你)\s*([\d.]+)\s*米", text)
+        name = re.sub(r"[(]\s*$", "", text[:m.start()].rstrip()).strip()
+        name = re.sub(r"^[✓✔√☑]\s*", "", name)
+        name = name.replace("(", "（").replace(")", "）")
+        return name, float(m[1]), None
+    m = _PENDING.search(text)
     if m:
-        name = re.sub(r"[（(]?\s*(?:距你|距离你).*$", "", text).strip(" ()（）")
-        return name, float(m.group(1)), None
+        return "", None, float(m[1])
     return "", None, None
 
 
@@ -138,12 +342,13 @@ def read_once(reader: ScreenReader):
 
 
 def read_screen_state(reader: ScreenReader):
-    """一次截图读出 (里程, 用时, 打卡点)。读不到关键数字时返回 None。"""
+    """缓存仅供显示；缺读/异常帧不作为有效状态进入导航和收尾判断。"""
     img = reader.shot()
     dist, elapsed = reader.stats(img)
-    if dist == 0.0 and elapsed == 0:
+    if not reader.stats_valid or (dist == 0.0 and elapsed == 0):
         return None
-    name, cp_dist, pending, punched = reader.point_info(img)
+    name, cp_dist, pending, bottom_punched = reader.point_info(img)
+    punched = reader.stats_punched if reader.stats_punched is not None else bottom_punched
     return RunState(dist, elapsed, punched, "", name, cp_dist, pending, "")
 
 

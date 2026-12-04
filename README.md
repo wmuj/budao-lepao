@@ -130,7 +130,7 @@ $$\vec{v} = - v_{\text{run}} \cdot \frac{\nabla d}{\|\nabla d\|_2}$$
         └───────────────────────┬────────────────────────────────┘
                                 ▼
         ┌────────────────────────────────────────────────┐
-        │      网易 MuMu 模拟器 (Android 12 / 1080x1920) │
+        │      网易 MuMu 模拟器 (Android 12 / 手机竖屏)  │
         │      步道乐跑 官方客户端 (无注入 / 无篡改)      │
         └────────────────────────────────────────────────┘
 ```
@@ -149,6 +149,8 @@ budao-lepao/
 ├── screen_state.py           # 机器视觉模块：RapidOCR 离线局部截屏解析器
 ├── campus_state.py           # 状态模型：RunState 实体类与数据解析
 ├── campus_run_sim.py         # 仿真平台：内置虚拟时钟的极速离线仿真器
+├── config.example.json       # 不含个人坐标的配置模板；config.json 仅保留本地
+├── tests/                    # unittest 回归：视觉、收尾、配置、路线、MuMu 与离线仿真
 ├── start_campus_run.bat      # Windows 一键执行入口
 ├── run_afternoon_once.bat    # 定时调度/自动化任务执行脚本
 ├── start_assistant.py        # 辅助调试启动工具
@@ -186,7 +188,7 @@ budao-lepao/
      * ❌ **不要安装最新官方 `v4.3.3`**：4.3.3 新增了 `libkadp.so` 加固壳与 `KwProtectSDK` 模拟器检测自杀逻辑，**即使在 Android 12 + DirectX + 关闭 ROOT 下也会直接闪退**；
      * ❌ **不要使用 `v4.2.6` 及更早版本**：服务端现已提示强制更新，无法进入首页；
      * > 本仓库遵循开源规范，**不分发任何官方或第三方修改版 APK**，请自行通过正规历史版本渠道核对官方签名后获取 `v4.3.1`。
-   * 模拟器分辨率建议配置为手机竖屏：`1080 x 1920` (DPI 480)，设备型号选择常见真机型号（如 Samsung SM-S9080 等）
+   * 模拟器使用手机竖屏，支持按实际截图尺寸缩放，包括 `720×1280`、`1080×1920`、`1080×2340`；`--check` 会检测横屏、运行时旋转及异常比例。
    * 模拟器系统设置中开启定位服务（高精度模式），**不要开启任何第三方模拟定位（Mock Location）应用**
    * 安装完成后，建议先执行一次环境与设备特征自检：
      ```bash
@@ -201,12 +203,27 @@ cd budao-lepao
 pip install -r requirements.txt
 ```
 
-### 3. 一键运行正式跑步
-确保 MuMu 模拟器已开启并在前台/后台运行，步道乐跑处于首页，在项目根目录下双击运行：
+### 3. 创建本校配置、自检、运行
+
+首次使用，在项目目录运行交互向导，填写实例、配速、公里数、打卡数及本校起点/轨迹：
+
+```bash
+python campus_run.py --init-config
+python campus_run.py --config config.json --check
+python campus_run.py --config config.json --auto-start --auto-finish
+```
+
+向导只生成本地配置，已有文件不会被覆盖。也可将 `config.example.json` 复制为 `config.json` 后编辑；模板中的起点和轨迹为 `null`，需要填写自己的 WGS-84 起点或轨迹路径。没有配置文件时，原 CLI 默认值与环境变量行为保留。
+
+配置优先级为：**显式 CLI 参数 > 配置文件 > 原有默认值/环境变量回退**。默认读取当前工作目录的 `config.json`，也可以用 `--config` 指定其他文件。配置中的 `track_file`、`mumu_dir` 相对路径以配置文件所在目录为基准；CLI 中的相对路径以当前工作目录为基准。`fixed_start: null` 表示采用轨迹文件/模式默认值，`false` 明确要求随机起点；用 `--no-fixed-start` 可覆盖配置中的 `true`。
+
+`config.json` 已在 `.gitignore` 中，请将个人坐标保留本地；使用其他配置文件名时也应自行加入忽略列表。
+
+MuMu 已运行、App 已登录后，也可以在项目根目录双击：
 ```bat
 start_campus_run.bat
 ```
-或通过命令行自主调优控制参数：
+双击入口会读取配置并启用自动起跑/收尾，不再用固定的公里数与打卡数覆盖本校设置。原命令仍可直接使用：
 ```bash
 python campus_run.py --pace 6.0 --km 2.05 --cps 2 --auto-start --auto-finish
 ```
@@ -214,11 +231,13 @@ python campus_run.py --pace 6.0 --km 2.05 --cps 2 --auto-start --auto-finish
 #### CLI 参数完整说明：
 | 参数 | 类型 | 默认值 | 参数含义与作用 |
 | :--- | :---: | :---: | :--- |
+| `--config` | `path` | 当前目录 `config.json`（若存在） | 加载 JSON 配置；显式 CLI 参数优先 |
+| `--init-config` | `flag` | 关闭 | 交互创建配置后退出；可搭配 `--config` 指定新文件路径，不连接模拟器 |
 | `--pace` | `float` | `6.0` | 目标平均配速（单位：分/公里）。`6.0` 即 `6'00"/km`，系统将动态控速锁定该值 |
 | `--km` | `float` | `2.05` | 目标总跑步里程（单位：公里）。建议略大于高校要求的 2.00 km 防止浮点误差 |
-| `--cps` | `int` | `2` | 需打卡的随机点数。跑满打卡点并达到里程后系统才允许收尾 |
-| `--auto-start` | `flag` | 开启 | 启动时自动点击 App 首页的“开始乐跑”，并全自动识别跳过各类权限提示弹窗 |
-| `--auto-finish` | `flag` | 开启 | 达标后自动长按结束按钮并确认保存，全程无需人工值守 |
+| `--cps` | `int` | `2` | 需打卡的点数；视觉模块支持 1～5 行，纯轨迹跑设为 `0` |
+| `--auto-start` / `--no-auto-start` | `flag` | CLI 关闭，双击入口开启 | 自动起跑，关键按钮优先使用 OCR 文本框中心，未命中才回退比例坐标 |
+| `--auto-finish` / `--no-auto-finish` | `flag` | CLI 关闭，双击入口开启 | 两次不同的有效读数连续满足打卡数、里程后才允许自动收尾 |
 | `--vm-index` | `int` | `0` | 指定 MuMu 多开实例编号（也可通过环境变量 `MUMU_VM_INDEX` 配置）。新建 Android 12 多开实例时通常为 `1` |
 | `--mumu-dir` | `path` | 自动发现 | 手动指定 MuMu 模拟器安装根目录（等价于环境变量 `MUMU_HOME`；自定义安装路径无法自动扫描时使用） |
 | `--start-lat` / `--start-lon` | `float` | 示例坐标 | 起始点 WGS-84 纬/经度（也可通过 `LEPAO_START_LAT` / `LEPAO_START_LON` 环境变量指定） |
@@ -226,10 +245,10 @@ python campus_run.py --pace 6.0 --km 2.05 --cps 2 --auto-start --auto-finish
 | `--track-coord` | `str` | `gcj02` | `--track-file` 坐标文件的坐标系（`gcj02` / `wgs84` / `bd09`，若 JSON 内指定 `coord_system` 则优先采用） |
 | `--track-mode` | `str` | 自动 | `stadium`=标准 6 点操场椭圆；`polyline`=严格按点序沿马路/小区道路跑（不拟合椭圆、默认固定从第 1 点起跑） |
 | `--track-loop` | `str` | `closed` | `polyline` 循环方式：`closed`=首尾闭合环形；`back_and_forth`=沿单条马路往返折返 |
-| `--fixed-start` | `flag` | 操场关闭/马路开启 | 固定从 `track.json` 第 1 点（或 `--start-lat`/`--start-lon`）起跑，不再每次随机选起点 |
+| `--fixed-start` / `--no-fixed-start` | `flag` | 操场关闭/马路开启 | 固定起点或显式改为随机起点；可覆盖配置文件 |
 | `--offset-north` / `--offset-east` | `float` | `0.0` | 定位米级微调（正数为向北/向东，负数为向南/向西；也可在 `track.json` 中写 `offset_north_m` / `offset_east_m`） |
 | `--mumu-coord` | `str` | `bd09` | MuMu 模拟器底层虚拟定位坐标系（默认 `bd09`；个别旧版模拟器若整体偏数百米可切换 `gcj02` / `wgs84`） |
-| `--check` | `flag` | 关闭 | 仅执行启动前环境与设备特征自检（Android 版本、App 版本、ROOT、Mock 定位、传感器、设备指纹），不启动跑步 |
+| `--check` | `flag` | 关闭 | 检查分辨率/竖屏、Android/App 版本、ROOT、Mock 定位、传感器和设备指纹，不启动跑步 |
 | `--skip-check` | `flag` | 关闭 | 跳过启动前自检直接运行 |
 
 #### 自定义轨迹示例（`track.json`）：
@@ -269,12 +288,16 @@ python campus_run.py --pace 6.0 --km 2.05 --cps 2 --auto-start --auto-finish
 * **纯沿轨迹自由跑（不跑方格探测）**：`python campus_run.py --track-file track.json --cps 0 --km 2.05 --auto-start --auto-finish`（或使用 `python run_freerun_2km.py --track-file track.json`）
 * **定向打卡 + 轨迹巡航**：`python campus_run.py --track-file track.json --cps 2 --km 2.05 --auto-start --auto-finish`
 
-### 4. 极速离线仿真（无须模拟器）
-本项目内置了完备的离线闭环仿真测试套件，使用虚拟时钟和假 App 接口验证算法：
+### 4. 自动化回归与离线仿真（无须模拟器）
+测试运行器只使用 Python 标准库 `unittest`，项目运行依赖仍按 `requirements.txt` 安装，不增加 pip 依赖：
 ```bash
+python -m unittest discover -s tests -v
 python campus_run_sim.py
 ```
-*可在 0.5 秒内极速推演 2.05km 跑步全过程，验证正交梯度下降寻路及起跑延时追赶逻辑的数学正确性。*
+
+覆盖 6 点操场的全部 720 种排列、多角度旋转、经纬度填反、马路闭合/折返和固定起点；视觉测试覆盖比例裁剪、同行拆框、多重括号、1～5 行、顶部计数、绿勾补充与 OCR 尖峰，并使用仓库已有公开截图在三种尺寸下运行真实 RapidOCR；控制测试验证重复旧帧、漏读及未达标帧不会促成提前保存。MuMu 测试使用临时目录与模拟 ADB 输出，不连接真实设备。
+
+离线仿真保留原三组定向跑，增加单点/三点/五点、纯操场、马路闭合与折返、南北校区坐标，共 11 个场景。测试通过说明这些回归场景通过，不代替新学校 App 布局和实际设备验收。
 
 ---
 
@@ -325,6 +348,14 @@ python campus_run_sim.py
 2. **开跑先跑方格和斜线**：
    * 若需要**全程贴合 6 点操场椭圆**（不找校园随机打卡点），请使用 `--track-file track.json --cps 0` 或 `run_freerun_2km.py --track-file track.json`（定向打卡模式 `--cps 2` 因需探测随机点方位，找点前会做 20m 正交探测）；
    * 新版已移除 `campus_run.py` 中硬编码的校区经纬度围栏（适配所有高校），并在开跑前新增 GPS 归位等待，消除从 MuMu 旧缓存坐标飞线回跑道的首段大斜线。
+
+### Q4：三个打卡点漏掉第一个、实际打卡两次却只认一次，或里程突然跳高？
+
+针对 Issue #6，底部识别范围已改为截图高度的 `66%～91%`，覆盖多行并避开底部操作按钮；OCR 按 y 中心聚类、按 x 拼接，支持 `3栋学生公寓（靠近5栋）（距你126.58米）` 及 `距您/距离`、`米/m`。优先选择尚未完成且含距离的目标，再读取“再跑 xx 米后分配打卡点”。
+
+打卡数优先取顶部“已打卡”标签对应的 `0～9` 整数；全文检测漏掉单个数字时，会按标签定位数字区域、归一化尺寸后再次识别。顶部不可读时才采用底部已完成文字/绿勾行数，同一行不会重复计数。
+
+里程与用时都经过单调时钟校验。里程单帧增量上限为 `max(60m, 5.5m/s × dt + 30m)`，超出时保留上一有效值但将本帧判为无效；`0.40 → 0.80 → 0.42` 不会污染缓存。两次实际读取连续满足打卡数和目标里程后才允许收尾，漏读和不达标读数会重置确认。若 App 离开前台，诊断会明确提示可能闪退到桌面/游戏中心，并提示检查 ROOT 和 App/Android 版本。
 
 ---
 
