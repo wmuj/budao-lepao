@@ -19,10 +19,27 @@ from campus_state import RunState
 # 比例区域包含右侧「已打卡」及最多五行目标，底部避开「长按暂停」。
 CROP_STATS = (0.04, 0.055, 0.96, 0.30)
 CROP_POINT = (0.04, 0.66, 0.98, 0.91)
+CROP_DIALOG = (0.06, 0.30, 0.94, 0.72)
+CROP_CONTROLS = (0.04, 0.88, 0.96, 0.99)
 _OCR = None
 _OCR_LOCK = threading.Lock()
 _NUMBER = r"\d+(?:\.\d+)?"
 _PENDING = re.compile(r"再跑\s*(" + _NUMBER + r")\s*(?:米|m)", re.I)
+_FACE_BADGE = re.compile(r"还需人脸验证\d*次?")
+_FACE_KEYWORDS = (
+    "需要进行人脸验证",
+    "验证成功后可继续",
+    "去验证",
+    "人脸验证",
+    "人脸识别",
+    "活体检测",
+    "刷脸",
+    "请将面部",
+    "请正对屏幕",
+    "请眨眼",
+    "请张嘴",
+    "请摇头",
+)
 
 
 def relative_box(size, ratios):
@@ -59,6 +76,63 @@ def parse_wm_size(text):
 
 def _text(text):
     return unicodedata.normalize("NFKC", str(text)).strip()
+
+
+def is_face_verify_text(text: str) -> bool:
+    """识别人脸验证弹窗/活体页文案，显式排除跑步页常驻的「还需人脸验证X次」徽标。"""
+    cleaned = re.sub(r"\s+", "", _text(text or ""))
+    if not cleaned:
+        return False
+    cleaned = _FACE_BADGE.sub("", cleaned)
+    return any(keyword in cleaned for keyword in _FACE_KEYWORDS)
+
+
+def is_pause_controls_text(text: str) -> bool:
+    """识别底部操作栏是否处于手动暂停态（左绿「继续」+ 右红「结束」）。"""
+    cleaned = re.sub(r"\s+", "", _text(text or ""))
+    if not cleaned or "长按暂停" in cleaned or "开始乐跑" in cleaned:
+        return False
+    return ("继续" in cleaned and "结束" in cleaned) or cleaned == "继续" or "结束" in cleaned
+
+
+def _mean_luma(img: Image.Image, ratios) -> float:
+    region = img.crop(relative_box(img.size, ratios)).convert("L")
+    sample = region.resize((max(1, min(64, region.width)), max(1, min(32, region.height))))
+    pixels = list(sample.getdata())
+    return sum(pixels) / len(pixels) if pixels else 255.0
+
+
+def _bright_ratio(img: Image.Image, ratios, threshold: int = 180) -> float:
+    region = img.crop(relative_box(img.size, ratios)).convert("L")
+    sample = region.resize((max(1, min(64, region.width)), max(1, min(48, region.height))))
+    pixels = list(sample.getdata())
+    return (sum(1 for v in pixels if v >= threshold) / len(pixels)) if pixels else 0.0
+
+
+def _has_dimmed_dialog(img: Image.Image) -> bool:
+    """快速初筛半透明黑蒙层 + 亮色居中弹窗（正常跑步页顶部卡片亮度约 240，弹窗遮罩下约 95）。"""
+    top_luma = _mean_luma(img, (0.10, 0.06, 0.90, 0.12))
+    if top_luma >= 175.0:
+        return False
+    return _bright_ratio(img, (0.16, 0.36, 0.84, 0.66), threshold=175) >= 0.15
+
+
+def _has_pause_red_button(img: Image.Image) -> bool:
+    """快速初筛暂停态右下角红色「结束」按钮，正常跑步帧无需额外 OCR。"""
+    region = img.crop(relative_box(img.size, (0.52, 0.88, 0.96, 0.98))).convert("RGB")
+    sample = region.resize((max(1, min(48, region.width)), max(1, min(24, region.height))))
+    pixels = list(sample.getdata())
+    if not pixels:
+        return False
+    red = sum(1 for r, g, b in pixels if r >= 170 and r - g >= 50 and r - b >= 40)
+    return (red / len(pixels)) >= 0.08
+
+
+def _has_visual_content(img: Image.Image) -> bool:
+    """排除单色空白占位图（用于保持纯白单元测试图零额外 OCR 调用）。"""
+    gray = img.convert("L")
+    lo, hi = gray.getextrema()
+    return (hi - lo) >= 16
 
 
 @dataclass(frozen=True)
@@ -149,7 +223,14 @@ def _ocr():
     global _OCR
     if _OCR is None:
         from rapidocr_onnxruntime import RapidOCR
-        _OCR = RapidOCR()
+        # 截屏已经足够清晰；默认按短边放大到 736 会把宽裁剪区扩成大图，
+        # 再叠加三个 ONNX 会话的默认线程池，实机单帧可耗时数秒。
+        _OCR = RapidOCR(
+            intra_op_num_threads=2,
+            inter_op_num_threads=1,
+            det_limit_type="max",
+            det_limit_side_len=736,
+        )
     return _OCR
 
 
@@ -158,14 +239,22 @@ class ScreenReader:
         disc = discover_mumu() if not adb_path else {}
         self.adb = adb_path or disc.get("adb")
         self.serial = serial or "127.0.0.1:16384"
+        self.reset_session()
+        self.screen_size = None
+        self.last_img = None
+        self.face_verify = False
+        self.face_verify_text = ""
+        self.run_paused = False
+        if not self.adb:
+            raise RuntimeError("未找到 adb")
+
+    def reset_session(self):
+        """仅在确认回到首页后清除上一趟的单调读数；暂停/人脸页保留历史。"""
         self._last_dist_m = 0.0
         self._last_elapsed_s = 0
         self._last_valid_at = None
         self.stats_valid = False
         self.stats_punched = None
-        self.screen_size = None
-        if not self.adb:
-            raise RuntimeError("未找到 adb")
 
     def shot(self) -> Image.Image:
         out = subprocess.run([self.adb, "-s", self.serial, "exec-out", "screencap", "-p"],
@@ -318,6 +407,18 @@ class ScreenReader:
         name, cp_dist, pending, _ = self.point_info(img)
         return name, cp_dist, pending
 
+    def detect_face_verify(self, img=None) -> str | None:
+        """检查中部弹窗区是否出现人脸验证提示或活体文案。"""
+        img = img if img is not None else self.shot()
+        text = " ".join(self._ocr_crop(img, relative_box(img.size, CROP_DIALOG)))
+        return text if is_face_verify_text(text) else None
+
+    def detect_paused(self, img=None) -> bool:
+        """检查底部操作区是否处于手动暂停态（继续 / 结束）。"""
+        img = img if img is not None else self.shot()
+        text = " ".join(self._ocr_crop(img, relative_box(img.size, CROP_CONTROLS)))
+        return is_pause_controls_text(text)
+
 
 def parse_point(text: str):
     """保留点名中的括号，仅去掉最后的距离部分；兼容全半角与拆框空格。"""
@@ -343,13 +444,39 @@ def read_once(reader: ScreenReader):
 
 def read_screen_state(reader: ScreenReader):
     """缓存仅供显示；缺读/异常帧不作为有效状态进入导航和收尾判断。"""
+    reader.face_verify = False
+    reader.face_verify_text = ""
+    reader.run_paused = False
+    reader.last_img = None
     img = reader.shot()
+    reader.last_img = img
+    checked_dialog = False
+
+    # 1. 带暗蒙层的居中弹窗（如「本次跑步需要进行人脸验证」）优先识别并暂停导航
+    if _has_dimmed_dialog(img):
+        checked_dialog = True
+        face_txt = reader.detect_face_verify(img)
+        if face_txt:
+            reader.face_verify = True
+            reader.face_verify_text = face_txt
+            return None
+
     dist, elapsed = reader.stats(img)
     if not reader.stats_valid or (dist == 0.0 and elapsed == 0):
+        # 2. 顶部仪表盘不可见（如点击「去验证」进入人脸活体/相机页）时兜底扫中部文案
+        if not checked_dialog and _has_visual_content(img):
+            face_txt = reader.detect_face_verify(img)
+            if face_txt:
+                reader.face_verify = True
+                reader.face_verify_text = face_txt
         return None
     name, cp_dist, pending, bottom_punched = reader.point_info(img)
     punched = reader.stats_punched if reader.stats_punched is not None else bottom_punched
-    return RunState(dist, elapsed, punched, "", name, cp_dist, pending, "")
+    control = ""
+    if _has_pause_red_button(img) and reader.detect_paused(img):
+        reader.run_paused = True
+        control = "继续/结束"
+    return RunState(dist, elapsed, punched, "", name, cp_dist, pending, control)
 
 
 if __name__ == "__main__":

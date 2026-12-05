@@ -52,8 +52,8 @@ from lepao.routes import (                               # noqa: E402
 from lepao.sensors import StepFeeder, cadence_for_speed  # noqa: E402
 
 from campus_state import RunState, read_run_xml          # noqa: E402
-from screen_state import (ScreenReader, parse_wm_size, read_screen_state,
-                          scale_box, scale_point)  # noqa: E402
+from screen_state import (ScreenReader, is_face_verify_text, parse_wm_size,
+                          read_screen_state, scale_box, scale_point)  # noqa: E402
 
 MANAGER = r"D:\Program Files\Netease\MuMu\nx_main\MuMuManager.exe"
 
@@ -63,17 +63,44 @@ V_MIN, V_MAX = 2.30, 4.40
 
 PROBE_M = 20.0
 STEP_MAX_M = 60.0
+APPROACH_SLICE_M = 15.0
+PROBE_SETTLE_S = 1.0
+PROBE_EXTRA_WAIT_S = 0.8
+FACE_SLOW_V = 0.65
 CP_ARRIVE_M = 20.0
 CP_DWELL_S = 12.0
 READ_INTERVAL_S = 0.5
 LAST_ERROR = None
 MAX_STATE_AGE_S = 15.0
 
+_NON_FACE_ACTIVITIES = (
+    "MapRunActivity",
+    "MainActivity",
+    "SplashActivity",
+    "RunResult",
+    "RunRecord",
+    "ResultActivity",
+    "RecordActivity",
+    "Finish",
+    "Summary",
+    "Login",
+)
+
 
 def is_app_activity(top, *activities):
     """桌面/游戏中心也可能叫 MainActivity，必须同时匹配包名和 Activity。"""
     return any("com.lptiyu.tanke/" in line and any(name in line for name in activities)
                for line in top.splitlines())
+
+
+def is_possible_face_activity(top: str) -> bool:
+    """判断前台是否位于步道乐跑内、但离开了跑步页/首页/结算页的子页面（如人脸/活体/相机验证页）。"""
+    if not top:
+        return False
+    components = re.findall(r"com\.lptiyu\.tanke/([^\s}]+)", top)
+    if not components:
+        return False
+    return not any(any(name in comp for name in _NON_FACE_ACTIVITIES) for comp in components)
 
 
 class FinishConfirmation:
@@ -159,7 +186,8 @@ class CampusRunner:
                  auto_start: bool = False, auto_finish: bool = False,
                  start_lat: float | None = None, start_lon: float | None = None,
                  adb_serial: str | None = None, track_anchors_wgs84=None,
-                 track_config: dict | None = None, fixed_start: bool | None = None):
+                 track_config: dict | None = None, fixed_start: bool | None = None,
+                 face_action: str = "pause"):
         self.c = client
         self.log = log
         self.target_pace_s = max(PACE_MIN_S + 30, min(PACE_MAX_S - 30, pace_min_km * 60.0))
@@ -172,6 +200,14 @@ class CampusRunner:
         self.source = source
         self.auto_start = auto_start
         self.auto_finish = auto_finish
+        self.face_action = face_action if face_action in ("pause", "slow") else "pause"
+        self._hold_reason: str | None = None
+        self._active_hold: str | None = None
+        self._interrupted_by_hold = False
+        self._last_activity_check = 0.0
+        self._last_dialog_fallback_check = 0.0
+        self._stalled_elapsed = None
+        self._stalled_since = 0.0
         self.reader = ScreenReader(
             adb_path=getattr(client, "adb_path", None),
             serial=adb_serial,
@@ -249,15 +285,146 @@ class CampusRunner:
         self.watcher = StateWatcher(self._read) if watcher else None
 
     # ---------- 状态 ----------
+    def _update_hold_reason_from_read(self, st: RunState | None):
+        """根据视觉识别与前台 Activity 更新挂起原因（face / paused / None）。"""
+        now = time.monotonic()
+        if self.reader is None:
+            self._hold_reason = "paused" if (st is not None and st.paused) else None
+            return st
+        if getattr(self.reader, "face_verify", False):
+            self._hold_reason = "face"
+            return None
+        if st is not None and (st.paused or getattr(self.reader, "run_paused", False)):
+            self._hold_reason = "paused"
+            return st
+        if st is None:
+            if now - self._last_activity_check >= 1.5:
+                self._last_activity_check = now
+                try:
+                    top = self._top_activity()
+                except Exception:
+                    top = ""
+                if is_possible_face_activity(top):
+                    self._hold_reason = "face"
+                    return None
+                if top and is_app_activity(top, "MapRunActivity") and self._hold_reason == "face":
+                    # 已切回跑步页但本帧未读到仪表盘，再扫一次中部确认是否仍有弹窗
+                    last_img = getattr(self.reader, "last_img", None)
+                    if last_img is not None and self.reader.detect_face_verify(last_img):
+                        self._hold_reason = "face"
+                        return None
+                    self._hold_reason = None
+            return None
+
+        # 正常读到仪表盘：若计时连续停滞 >= 3s，做一次兜底弹窗/暂停检查（兼容无暗蒙层版本）
+        if self._stalled_elapsed != st.elapsed_s:
+            self._stalled_elapsed = st.elapsed_s
+            self._stalled_since = now
+            self._hold_reason = None
+        elif (now - self._stalled_since >= 3.0
+              and now - self._last_dialog_fallback_check >= 3.0
+              and getattr(self.reader, "last_img", None) is not None):
+            self._last_dialog_fallback_check = now
+            last_img = self.reader.last_img
+            try:
+                if self.reader.detect_face_verify(last_img):
+                    self.reader.face_verify = True
+                    self._hold_reason = "face"
+                    return None
+                if self.reader.detect_paused(last_img):
+                    self.reader.run_paused = True
+                    self._hold_reason = "paused"
+                    return RunState(st.distance_m, st.elapsed_s, st.punched, st.point_text,
+                                    st.cp_name, st.cp_dist_m, st.pending_m, "继续/结束")
+            except Exception:
+                pass
+            self._hold_reason = None
+        return st
+
     def _read(self):
         try:
             st = read_screen_state(self.reader) if self.reader is not None else read_run_xml(self.c)
         except Exception:
             self.finish_confirmation.observe(None)
             raise
+        st = self._update_hold_reason_from_read(st)
         # 每次实际读取都参与确认，不能漏掉主循环两次轮询之间的异常/不达标帧。
         self.finish_confirmation.observe(st)
         return st
+
+    def _pause_feeder(self):
+        if hasattr(self.feeder, "pause"):
+            self.feeder.pause()
+
+    def _resume_feeder(self):
+        if hasattr(self.feeder, "resume"):
+            self.feeder.resume()
+
+    def _set_hold_state(self, reason: str | None):
+        if reason == self._active_hold:
+            return
+        prev = self._active_hold
+        self._active_hold = reason
+        if reason == "face":
+            self._pause_feeder()
+            if self.face_action == "slow":
+                self.log("检测到人脸验证，已停止 MuMu 摇一摇并切换低速微移，请完成验证…")
+            else:
+                self.log("检测到人脸验证，已停止 MuMu 摇一摇并暂停移动，请完成验证…")
+        elif reason == "paused":
+            self._pause_feeder()
+            self.log("检测到 App 处于暂停状态，已停止 MuMu 摇一摇并暂停移动，点击「继续」后自动恢复…")
+        elif prev is not None:
+            self.last = time.monotonic()
+            self._resume_feeder()
+            self.log("已恢复正常跑步状态，继续 MuMu 摇一摇与导航。")
+
+    def _current_hold_reason(self) -> str | None:
+        if self._hold_reason is not None:
+            return self._hold_reason
+        if self.watcher is not None and self.watcher.latest is not None and self.watcher.latest.paused:
+            return "paused"
+        return None
+
+    def wait_while_held(self) -> bool:
+        """若当前处于人脸验证或手动暂停态，立即停摇一摇并阻塞等待恢复；返回是否发生过挂起。"""
+        reason = self._current_hold_reason()
+        if reason is None:
+            if self._active_hold is not None:
+                self._set_hold_state(None)
+            return False
+        self._interrupted_by_hold = True
+        next_app_check = time.monotonic() + 12.0
+        while True:
+            if self.watcher is None:
+                self._read()
+            elif self.watcher.fatal:
+                raise RuntimeError("界面读取失败：%s" % self.watcher.fatal)
+            reason = self._current_hold_reason()
+            if reason is None:
+                break
+            self._set_hold_state(reason)
+            now = time.monotonic()
+            if reason == "face" and self.face_action == "slow":
+                dt = min(max(0.0, now - self.last), 0.5)
+                self.last = now
+                if dt > 0:
+                    dn = math.cos(math.radians(self.bearing)) * FACE_SLOW_V * dt
+                    de = math.sin(math.radians(self.bearing)) * FACE_SLOW_V * dt
+                    self.lat, self.lon = offset_meters(self.lat, self.lon, dn, de)
+                    self.c.set_wgs84(self.lat, self.lon)
+            else:
+                self.last = now
+            if now >= next_app_check:
+                try:
+                    self._raise_if_app_left()
+                except Exception as exc:
+                    if "已离开前台" in str(exc):
+                        raise
+                next_app_check = now + 12.0
+            time.sleep(0.25)
+        self._set_hold_state(None)
+        return True
 
     def state(self):
         if self.watcher is not None:
@@ -268,9 +435,9 @@ class CampusRunner:
             return self.watcher.latest
         return self._read()
 
-    def fresh_state(self, since: float):
+    def fresh_state(self, since: float, timeout: float = 10.0):
         if self.watcher is not None:
-            return self.watcher.wait_fresh(since)
+            return self.watcher.wait_fresh(since, timeout=timeout)
         return self._read()
 
     # ---------- 运动学 ----------
@@ -281,9 +448,16 @@ class CampusRunner:
         self.c.set_wgs84(self.lat, self.lon)
 
     def move_for(self, seconds: float, control: bool = True):
-        end = time.monotonic() + max(0.0, seconds)
+        self._interrupted_by_hold = False
+        if self.wait_while_held():
+            return
+        self.last = time.monotonic()
+        end = self.last + max(0.0, seconds)
         next_ctrl = 0.0
         while True:
+            if self._current_hold_reason() is not None:
+                self.wait_while_held()
+                return
             now = time.monotonic()
             dt = now - self.last
             self.last = now
@@ -292,6 +466,9 @@ class CampusRunner:
             if control and now >= next_ctrl:
                 st = self.state()
                 if st is not None:
+                    if st.paused:
+                        self.wait_while_held()
+                        return
                     self.update_speed(st)
                 next_ctrl = now + 2.0
             if now >= end:
@@ -320,31 +497,94 @@ class CampusRunner:
         self.feeder.set_cadence(cadence_for_speed(self.v * 3.6))
 
     # ---------- 导航 ----------
-    def bearing_to_checkpoint(self, dist: float) -> float:
-        s0 = self.fresh_state(time.monotonic() + 0.1) if self.watcher else None
+    def _read_probe_dist(self, prev_dist: float | None = None) -> float | None:
+        """探测位移后等待 App 距离刷新稳定；若期间被暂停/人脸打断则返回 None。"""
+        if self._current_hold_reason() is not None:
+            self.wait_while_held()
+            return None
+        if self.watcher is None:
+            st = self._read()
+            if st is None or st.paused:
+                return None
+            return st.cp_dist_m
+        t_done = time.monotonic()
+        st = self.fresh_state(t_done + PROBE_SETTLE_S, timeout=5.0)
+        if self._current_hold_reason() is not None:
+            self.wait_while_held()
+            return None
+        if st is None or st.cp_dist_m is None:
+            return None
+        # 若读数与移动前完全相同，再给 App 一次短刷新机会，避免 UI 延迟导致 Δ=0 串台
+        if prev_dist is not None and abs(st.cp_dist_m - prev_dist) < 1e-3:
+            st2 = self.fresh_state(time.monotonic() + PROBE_EXTRA_WAIT_S, timeout=3.0)
+            if self._current_hold_reason() is not None:
+                self.wait_while_held()
+                return None
+            if st2 is not None and st2.cp_dist_m is not None:
+                st = st2
+        return st.cp_dist_m
+
+    def _probe_leg(self, heading_deg: float, prev_dist: float | None) -> tuple[float | None, float]:
+        lat0, lon0 = self.lat, self.lon
+        self.move_meters(PROBE_M, heading_deg)
+        if self._interrupted_by_hold:
+            return None, 0.0
+        actual_m = haversine(lat0, lon0, self.lat, self.lon)
+        d_end = self._read_probe_dist(prev_dist=prev_dist)
+        if self._interrupted_by_hold:
+            return None, 0.0
+        return d_end, actual_m
+
+    def bearing_to_checkpoint(self, dist: float) -> float | None:
+        if self.wait_while_held():
+            return None
+        s0 = self.fresh_state(time.monotonic() + 0.1, timeout=4.0) if self.watcher else None
+        if self._current_hold_reason() is not None:
+            self.wait_while_held()
+            return None
         d0 = s0.cp_dist_m if s0 and s0.cp_dist_m is not None else dist
-        self.move_meters(PROBE_M, 0.0)
-        s1 = self.fresh_state(time.monotonic() + (0.4 if self.watcher else 0.0))
-        d1 = s1.cp_dist_m if s1 and s1.cp_dist_m is not None else d0
-        self.move_meters(PROBE_M, 90.0)
-        s2 = self.fresh_state(time.monotonic() + (0.4 if self.watcher else 0.0))
-        d2 = s2.cp_dist_m if s2 and s2.cp_dist_m is not None else d1
-        g_n = (d1 - d0) / PROBE_M
-        g_e = (d2 - d1) / PROBE_M
+
+        d1, step_n = self._probe_leg(0.0, d0)
+        if self._interrupted_by_hold:
+            return None
+        d2, step_e = self._probe_leg(90.0, d1 if d1 is not None else d0)
+        if self._interrupted_by_hold:
+            return None
+
+        if d1 is not None and d2 is not None and step_n >= 1.0 and step_e >= 1.0:
+            g_n = (d1 - d0) / step_n
+            g_e = (d2 - d1) / step_e
+            log_dn, log_de = d1 - d0, d2 - d1
+        else:
+            g_n = g_e = 0.0
+            log_dn = log_de = 0.0
+
+        used_second = False
         if math.hypot(g_n, g_e) < 0.08:
-            self.move_meters(PROBE_M, 180.0)
-            s3 = self.fresh_state(time.monotonic() + (0.4 if self.watcher else 0.0))
-            d3 = s3.cp_dist_m if s3 and s3.cp_dist_m is not None else d2
-            self.move_meters(PROBE_M, 270.0)
-            s4 = self.fresh_state(time.monotonic() + (0.4 if self.watcher else 0.0))
-            d4 = s4.cp_dist_m if s4 and s4.cp_dist_m is not None else d3
-            g_n = (d3 - d2) / PROBE_M
-            g_e = (d4 - d3) / PROBE_M
+            d_base = d2 if d2 is not None else self._read_probe_dist()
+            if self._interrupted_by_hold:
+                return None
+            if d_base is None:
+                d_base = d0
+            d3, step_s = self._probe_leg(180.0, d_base)
+            if self._interrupted_by_hold:
+                return None
+            d4, step_w = self._probe_leg(270.0, d3 if d3 is not None else d_base)
+            if self._interrupted_by_hold:
+                return None
+            if d3 is not None and d4 is not None and step_s >= 1.0 and step_w >= 1.0:
+                # 向南(180°)为 -N、向西(270°)为 -E，北向/东向梯度必须取负号
+                g_n = -(d3 - d_base) / step_s
+                g_e = -(d4 - d3) / step_w
+                log_dn, log_de = -(d3 - d_base), -(d4 - d3)
+                used_second = True
+
         if math.hypot(g_n, g_e) < 0.05:
             b = (self.bearing + 137.0) % 360.0
         else:
             b = math.degrees(math.atan2(-g_e, -g_n)) % 360.0
-        self.log("探测方位：%.1f° (ΔN=%.1fm, ΔE=%.1fm)" % (b, d1 - d0, d2 - d1))
+        tag = " [二次探测]" if used_second else ""
+        self.log("探测方位：%.1f° (ΔN=%+.1fm, ΔE=%+.1fm)%s" % (b, log_dn, log_de, tag))
         return b
 
     def _settle_start_gps(self, target, timeout: float = 6.0, tol_m: float = 15.0) -> bool:
@@ -382,9 +622,16 @@ class CampusRunner:
 
     def move_along_track(self, meters: float, control: bool = True):
         """沿已加载的 6 点标准操场跑道平滑推进指定距离（逆时针椭圆闭环）。"""
+        self._interrupted_by_hold = False
+        if self.wait_while_held():
+            return
         rem = max(0.0, meters)
+        self.last = time.monotonic()
         next_ctrl = 0.0
         while rem > 1e-3:
+            if self._current_hold_reason() is not None:
+                self.wait_while_held()
+                return
             now = time.monotonic()
             dt = now - self.last
             self.last = now
@@ -400,6 +647,9 @@ class CampusRunner:
             if control and now >= next_ctrl:
                 st = self.state()
                 if st is not None:
+                    if st.paused:
+                        self.wait_while_held()
+                        return
                     self.update_speed(st)
                 next_ctrl = now + 2.0
             if rem <= 1e-3:
@@ -461,9 +711,19 @@ class CampusRunner:
         last_confirm_state = None
         need_probe = True
         for _ in range(60):
+            if self.wait_while_held():
+                need_probe = True
+                continue
             cur = self.state()
             if cur is None:
+                if self.wait_while_held():
+                    need_probe = True
+                    continue
                 self.move_for(2.0)
+                continue
+            if cur.paused:
+                self.wait_while_held()
+                need_probe = True
                 continue
             if cur is not last_confirm_state:
                 hit, cand = self._punch_signal(cur, name, cand)
@@ -482,28 +742,89 @@ class CampusRunner:
             if dist <= CP_ARRIVE_M:
                 break
             if need_probe:
-                self.bearing = self.bearing_to_checkpoint(dist)
+                probed = self.bearing_to_checkpoint(dist)
+                if probed is None:
+                    need_probe = True
+                    continue
+                self.bearing = probed
                 need_probe = False
-                cur_after_probe = self.fresh_state(time.monotonic() + (0.2 if self.watcher else 0.0))
+                cur_after_probe = self.fresh_state(time.monotonic() + (0.2 if self.watcher else 0.0), timeout=4.0)
                 if cur_after_probe and cur_after_probe.cp_dist_m is not None:
                     dist = cur_after_probe.cp_dist_m
                 if dist <= CP_ARRIVE_M:
                     break
             step = min(max(dist - CP_ARRIVE_M * 0.6, 15.0), STEP_MAX_M)
-            self.move_meters(step)
-            nxt = self.fresh_state(time.monotonic() + (0.4 if self.watcher else 0.0))
+            leg_start_dist = dist
+            best_dist = dist
+            moved = 0.0
+            aborted_early = False
+            while moved < step - 0.5:
+                slice_m = min(APPROACH_SLICE_M, step - moved)
+                lat0, lon0 = self.lat, self.lon
+                self.move_meters(slice_m)
+                moved += haversine(lat0, lon0, self.lat, self.lon)
+                if self._interrupted_by_hold:
+                    need_probe = True
+                    aborted_early = True
+                    break
+                mid = self.state()
+                if mid is None:
+                    continue
+                if mid.paused:
+                    self.wait_while_held()
+                    need_probe = True
+                    aborted_early = True
+                    break
+                if mid is not last_confirm_state:
+                    hit, cand = self._punch_signal(mid, name, cand)
+                    confirm = confirm + 1 if hit else 0
+                    last_confirm_state = mid
+                if confirm >= 2:
+                    self.punched = max(self.punched + 1, mid.punched)
+                    self.log("✔ 打卡成功（%s），累计 %d 个" % (name, self.punched))
+                    return True
+                if mid.cp_dist_m is not None:
+                    dist = mid.cp_dist_m
+                    if dist < best_dist:
+                        best_dist = dist
+                    if moved < step - 0.5:
+                        pace_s = mid.avg_pace_s
+                        pace_str = "%d'%02d\"" % (pace_s // 60, pace_s % 60) if pace_s else "--"
+                        self.log("→ 追踪「%s」：距 %.1f m | %.2fkm 均速%s" % (
+                            name, mid.cp_dist_m, mid.distance_m / 1000.0, pace_str))
+                    if dist <= CP_ARRIVE_M:
+                        aborted_early = True
+                        break
+                    if moved >= APPROACH_SLICE_M * 0.8 and dist > best_dist + 12.0:
+                        self.log("距离明显反增 (%.1f -> %.1f)，立即重新校准方向" % (best_dist, dist))
+                        need_probe = True
+                        aborted_early = True
+                        break
+            if aborted_early:
+                if dist <= CP_ARRIVE_M:
+                    break
+                continue
+            nxt = self.fresh_state(time.monotonic() + (0.4 if self.watcher else 0.0), timeout=5.0)
+            if self._current_hold_reason() is not None:
+                self.wait_while_held()
+                need_probe = True
+                continue
             if nxt is not None and nxt.cp_dist_m is not None:
                 pace_s = nxt.avg_pace_s
                 pace_str = "%d'%02d\"" % (pace_s // 60, pace_s % 60) if pace_s else "--"
                 self.log("→ 逼近「%s」：距 %.1f m (原 %.1f m) | %.2fkm 均速%s" % (
-                    name, nxt.cp_dist_m, dist, nxt.distance_m / 1000.0, pace_str))
-                if nxt.cp_dist_m > dist - (step * 0.3):
-                    self.log("距离未明显缩短 (%.1f -> %.1f)，重新校准方向" % (dist, nxt.cp_dist_m))
+                    name, nxt.cp_dist_m, leg_start_dist, nxt.distance_m / 1000.0, pace_str))
+                dist = nxt.cp_dist_m
+                if nxt.cp_dist_m > leg_start_dist - (max(moved, 1.0) * 0.3):
+                    self.log("距离未明显缩短 (%.1f -> %.1f)，重新校准方向" % (leg_start_dist, nxt.cp_dist_m))
                     need_probe = True
 
         self.log("已进入打卡半径，原地停留 %.0f 秒等待系统打卡" % CP_DWELL_S)
         end = time.monotonic() + CP_DWELL_S
         while time.monotonic() < end:
+            if self.wait_while_held():
+                end = time.monotonic() + CP_DWELL_S
+                continue
             cur = self.state()
             if cur is not last_confirm_state:
                 hit, cand = self._punch_signal(cur, name, cand)
@@ -645,6 +966,23 @@ class CampusRunner:
             pass
         return None
 
+    def _wait_prestart_face_verify(self):
+        """开跑前若弹出人脸验证提示框，等待用户完成验证后再继续点击开始。"""
+        self.log("检测到开跑前人脸验证弹窗，请在模拟器中完成人脸验证（验证完将自动继续）…")
+        while True:
+            time.sleep(1.5)
+            top = self._top_activity()
+            if is_possible_face_activity(top):
+                continue
+            self._raise_if_app_left(top)
+            if self.reader is None:
+                return
+            img = self.reader.shot()
+            dlg = self._ui_text(img, (50, 500, 1030, 1700))
+            if is_face_verify_text(dlg):
+                continue
+            return
+
     def auto_start_if_needed(self):
         self._ensure_screen_awake()
         top = self._top_activity()
@@ -669,6 +1007,8 @@ class CampusRunner:
                 if "我知道了" in dlg:
                     self._tap_text("我知道了", (540, 1349), img)
                     time.sleep(1.0)
+                elif is_face_verify_text(dlg):
+                    self._wait_prestart_face_verify()
             self._tap_text(("开始乐跑", "开始"), (559, 1812), box=(150, 1740, 950, 1890))
             time.sleep(1.0)
             return
@@ -767,6 +1107,8 @@ class CampusRunner:
                 if "我知道了" in dlg:
                     self._tap_text("我知道了", (540, 1349), img)
                     time.sleep(1.0)
+                elif is_face_verify_text(dlg):
+                    self._wait_prestart_face_verify()
             self._tap_text(("开始乐跑", "开始"), (559, 1812), box=(150, 1740, 950, 1890))
             time.sleep(1.0)
 
@@ -833,8 +1175,23 @@ class CampusRunner:
             self.watcher.start()
         self.log("等待 App 开始记录（请在乐跑点「开始乐跑」）…")
         next_diagnostic = time.monotonic() + 12.0
+        waiting_hold_logged = None
         while True:
             st = self.state()
+            hold = self._current_hold_reason()
+            if hold == "face":
+                if waiting_hold_logged != "face":
+                    self.log("检测到开跑前人脸验证，请先完成人脸验证…")
+                    waiting_hold_logged = "face"
+                time.sleep(0.5)
+                continue
+            if hold == "paused" or (st is not None and st.paused):
+                if waiting_hold_logged != "paused":
+                    self.log("检测到跑步当前处于暂停状态，请先点击「继续」恢复跑步…")
+                    waiting_hold_logged = "paused"
+                time.sleep(0.5)
+                continue
+            waiting_hold_logged = None
             if st is not None and st.elapsed_s >= 1:
                 break
             if self.watcher is not None and self.watcher.fatal:
@@ -853,7 +1210,13 @@ class CampusRunner:
         none_since = None
         try:
             while True:
+                if self.wait_while_held():
+                    none_since = None
+                    continue
                 st = self.state()
+                if self.wait_while_held():
+                    none_since = None
+                    continue
                 confirmed = self.finish_confirmation.confirmed_for(st)
                 if st is None:
                     now = time.monotonic()
@@ -1144,9 +1507,20 @@ def build_parser():
                     help="MuMu 模拟器虚拟定位底层坐标系（默认 bd09；若老版本偏差约数百米可试 gcj02/wgs84）")
     ap.add_argument("--vm-index", type=int, default=None, help="MuMu 模拟器多开实例编号（默认读环境变量 MUMU_VM_INDEX，未设置则为 0）")
     ap.add_argument("--mumu-dir", default=None, help="手动指定 MuMu 模拟器安装根目录（等价设置环境变量 MUMU_HOME）")
+    ap.add_argument("--face-action", default="pause", choices=("pause", "slow"),
+                    help="检测到人脸验证时的运动策略：pause=停止摇一摇并暂停移动（默认），slow=停止摇一摇并极低速微移")
     ap.add_argument("--check", action="store_true", help="仅执行启动前环境与设备特征自检，不启动跑步")
     ap.add_argument("--skip-check", action="store_true", help="跳过启动前环境与设备特征自检")
     return ap
+
+
+_CONFIG_KEY_HINTS = {
+    "mode": "track_mode",
+    "loop": "track_loop",
+    "coord_system": "track_coord",
+    "offset_north_m": "offset_north",
+    "offset_east_m": "offset_east",
+}
 
 
 def _validate_config(data, parser, config_path):
@@ -1156,6 +1530,9 @@ def _validate_config(data, parser, config_path):
                if a.dest not in ("help", "config", "init_config", "check", "skip_check")}
     for key, value in data.items():
         if key not in actions:
+            hint = _CONFIG_KEY_HINTS.get(key)
+            if hint:
+                parser.error("未知配置项：%s（config.json 中请改写为 %s；%s 仅用于 track.json）" % (key, hint, key))
             parser.error("未知配置项：%s" % key)
         action = actions[key]
         if value is None and action.default is None:
@@ -1346,7 +1723,8 @@ def main():
                           auto_start=args.auto_start, auto_finish=args.auto_finish,
                           start_lat=args.start_lat, start_lon=args.start_lon,
                           adb_serial=serial, track_config=track_cfg,
-                          fixed_start=args.fixed_start)
+                          fixed_start=args.fixed_start,
+                          face_action=args.face_action)
     try:
         runner.run()
     except KeyboardInterrupt:

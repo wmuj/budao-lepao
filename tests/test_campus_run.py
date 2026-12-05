@@ -349,12 +349,21 @@ class ConfigTests(unittest.TestCase):
     def test_bad_configs_fail_before_device_access(self):
         invalid = [{"cp": 3}, {"cps": True}, {"vm_index": -1}, {"fixed_start": "false"},
                    {"pace": "6"}, {"km": float("nan")}, {"track_mode": "triangle"}, [],
-                   {"start_lat": 118.5, "start_lon": 30}, {"mumu_coord": "bad"}]
+                   {"start_lat": 118.5, "start_lon": 30}, {"mumu_coord": "bad"},
+                   {"face_action": "teleport"}]
         for data in invalid:
             with self.subTest(data=data):
                 self.write(data)
                 with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     cr.parse_args([])
+        # 误把 track.json 的 mode/loop 写进 config.json 时应给出明确提示
+        for wrong, expected in (("mode", "track_mode"), ("loop", "track_loop")):
+            with self.subTest(wrong=wrong):
+                self.write({wrong: "polyline"})
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                    cr.parse_args([])
+                self.assertIn(expected, err.getvalue())
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cr.parse_args(["--config", "missing.json"])
 
@@ -372,6 +381,140 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "配置已存在"):
             cr.init_config(input_fn=Mock(), log=Mock())
         self.assertEqual(path.read_bytes(), before)
+
+
+class ProbingAndHoldTests(unittest.TestCase):
+    def _make_runner(self, face_action="pause"):
+        client = Mock()
+        client.gps_status.return_value = {"location": (31.64, 118.90)}
+        runner = cr.CampusRunner(client, 6.0, 2.05, 2, source="xml", watcher=False,
+                                 log=Mock(), face_action=face_action)
+        runner.feeder = Mock()
+        return runner
+
+    def test_second_quadrant_probing_primary_and_secondary_sign(self):
+        # 打卡点位于第二象限（西北方向：北 +220m，西 -220m，真方位角 315°）
+        from lepao.geo import haversine, offset_meters
+
+        for force_secondary in (False, True):
+            with self.subTest(force_secondary=force_secondary):
+                runner = self._make_runner()
+                target = offset_meters(runner.lat, runner.lon, 220.0, -220.0)
+                clock = VirtualClock()
+                reads = {"n": 0}
+
+                def fake_read():
+                    reads["n"] += 1
+                    # 强制模拟首次探测(北/东)未刷新出距离变化，验证二次探测(南/西)符号正确不反转 180°
+                    if force_secondary and reads["n"] <= 2:
+                        return RunState(1000, 360, 0, "", "5号公寓", 311.1, None, "")
+                    d = haversine(runner.lat, runner.lon, *target)
+                    return RunState(1000, 360, 0, "", "5号公寓", d, None, "")
+
+                with patch.object(cr, "time", clock), patch.object(runner, "_read", side_effect=fake_read):
+                    d0 = haversine(runner.lat, runner.lon, *target)
+                    bearing = runner.bearing_to_checkpoint(d0)
+                self.assertIsNotNone(bearing)
+                # 方位角必须落在第二象限西北附近（约 315° ± 15°），绝不能反算成 135°
+                err = abs((bearing - 315.0 + 180.0) % 360.0 - 180.0)
+                self.assertLess(err, 15.0)
+
+    def test_face_verify_pauses_feeder_and_motion_then_resumes_without_jump(self):
+        runner = self._make_runner(face_action="pause")
+        clock = VirtualClock()
+        runner.last = clock.monotonic()
+        start_pos = (runner.lat, runner.lon)
+        ticks = {"count": 0}
+
+        def fake_read():
+            ticks["count"] += 1
+            if ticks["count"] <= 3:
+                runner._hold_reason = "face"
+                return None
+            runner._hold_reason = None
+            return RunState(1000, 360, 0, "", "目标点", 120.0, None, "")
+
+        runner._hold_reason = "face"
+        with patch.object(cr, "time", clock), patch.object(runner, "_read", side_effect=fake_read):
+            held = runner.wait_while_held()
+        self.assertTrue(held)
+        runner.feeder.pause.assert_called()
+        runner.feeder.resume.assert_called_once()
+        # pause 模式下不发送位移坐标，且恢复时重置了 self.last
+        self.assertEqual((runner.lat, runner.lon), start_pos)
+        runner.c.set_wgs84.assert_not_called()
+        self.assertEqual(runner.last, clock.monotonic())
+
+    def test_face_verify_slow_mode_pauses_feeder_and_moves_slowly(self):
+        runner = self._make_runner(face_action="slow")
+        clock = VirtualClock()
+        runner.last = clock.monotonic()
+        ticks = {"count": 0}
+
+        def fake_read():
+            ticks["count"] += 1
+            if ticks["count"] <= 3:
+                runner._hold_reason = "face"
+                return None
+            runner._hold_reason = None
+            return RunState(1000, 360, 0, "", "目标点", 120.0, None, "")
+
+        runner._hold_reason = "face"
+        with patch.object(cr, "time", clock), patch.object(runner, "_read", side_effect=fake_read):
+            held = runner.wait_while_held()
+        self.assertTrue(held)
+        runner.feeder.pause.assert_called()
+        runner.feeder.resume.assert_called_once()
+        self.assertGreater(runner.c.set_wgs84.call_count, 0)
+
+    def test_manual_pause_blocks_startup_until_resumed(self):
+        runner = self._make_runner()
+        states = [
+            RunState(1000, 360, 0, "", "目标", 200.0, None, "继续/结束"),
+            RunState(2050, 738, 2, "", "", None, None, "长按暂停"),
+            RunState(2050, 740, 2, "", "", None, None, "长按暂停"),
+            RunState(2050, 742, 2, "", "", None, None, "长按暂停"),
+        ]
+        clock = VirtualClock()
+        with patch.object(cr, "time", clock), patch.object(cr, "read_run_xml", side_effect=states):
+            runner.run()
+        runner.feeder.start.assert_called_once()
+        self.assertTrue(any("暂停状态" in str(call.args[0]) for call in runner.log.call_args_list))
+
+    def test_possible_face_activity_classification(self):
+        self.assertTrue(cr.is_possible_face_activity("topResumedActivity=ActivityRecord{com.lptiyu.tanke/.face.FaceVerifyActivity}"))
+        self.assertFalse(cr.is_possible_face_activity("topResumedActivity=ActivityRecord{com.lptiyu.tanke/.MapRunActivity}"))
+        self.assertFalse(cr.is_possible_face_activity("topResumedActivity=ActivityRecord{com.lptiyu.tanke/.activities.MainActivity}"))
+        self.assertFalse(cr.is_possible_face_activity("topResumedActivity=ActivityRecord{com.lptiyu.tanke/.RunResultActivity}"))
+        self.assertFalse(cr.is_possible_face_activity("topResumedActivity=ActivityRecord{com.android.launcher3/.Launcher}"))
+
+    def test_approach_slices_stop_early_when_entering_radius(self):
+        runner = self._make_runner()
+        clock = VirtualClock()
+        # 初始距 55m，跑过第 1 片(15m)后屏幕已显示 18m，应立刻早停进入打卡停留，不再跑满 55m
+        states = iter([
+            RunState(1000, 360, 0, "", "5号公寓", 55.0, None, ""),   # loop check
+            RunState(1015, 366, 0, "", "5号公寓", 18.0, None, ""),   # 1st slice mid check -> early break
+            RunState(1018, 368, 1, "", "", None, None, ""),          # dwell confirm 1
+            RunState(1020, 370, 1, "", "", None, None, ""),          # dwell confirm 2 -> punched
+        ])
+        runner.bearing = 315.0
+        move_calls = []
+
+        def fake_move(meters, bearing=None):
+            move_calls.append(meters)
+            from lepao.geo import offset_meters
+            runner.lat, runner.lon = offset_meters(runner.lat, runner.lon, meters, 0.0)
+
+        with patch.object(cr, "time", clock), \
+                patch.object(runner, "bearing_to_checkpoint", return_value=315.0), \
+                patch.object(runner, "fresh_state", return_value=RunState(1000, 360, 0, "", "5号公寓", 55.0, None, "")), \
+                patch.object(runner, "state", side_effect=lambda: next(states)), \
+                patch.object(runner, "move_meters", side_effect=fake_move), \
+                patch.object(runner, "move_for"):
+            ok = runner.go_to_checkpoint(RunState(1000, 360, 0, "", "5号公寓", 55.0, None, ""))
+        self.assertTrue(ok)
+        self.assertEqual(move_calls, [cr.APPROACH_SLICE_M])
 
 
 if __name__ == "__main__":

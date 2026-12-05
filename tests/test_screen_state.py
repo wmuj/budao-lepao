@@ -174,6 +174,14 @@ class ScreenStateTests(unittest.TestCase):
             self.assertIsNone(ss.read_screen_state(self.reader))
             self.assertEqual(self.reader._last_dist_m, 400)
 
+    def test_confirmed_new_session_accepts_reset_counters(self):
+        with patch.object(self.reader, "_ocr_boxes", return_value=dashboard("0.40", "00:02:44")):
+            self.reader.stats(self.img)
+        self.reader.reset_session()
+        with patch.object(self.reader, "_ocr_boxes", return_value=dashboard("0.01", "00:00:03", 0)):
+            self.assertEqual(self.reader.stats(self.img), (10.0, 3))
+        self.assertTrue(self.reader.stats_valid)
+
     def test_punched_dashboard_authority_and_bottom_fallback(self):
         bottom = ss.ocr_boxes([raw_box("已打卡", 850, 1400)])
         for top, expected in ((2, 2), (0, 0), (None, 1)):
@@ -204,6 +212,47 @@ class ScreenStateTests(unittest.TestCase):
         boxes = ss.ocr_boxes([raw_box("0.80", score=0.1), raw_box("nan", score=float("nan")),
                               raw_box("已打卡", x=float("inf")), raw_box("0.40")])
         self.assertEqual([b.text for b in boxes], ["0.40"])
+
+    def test_face_verify_and_pause_text_detection(self):
+        self.assertTrue(ss.is_face_verify_text("本次跑步需要进行人脸验证 验证成功后可继续跑步 去验证"))
+        self.assertTrue(ss.is_face_verify_text("请将面部移入框内"))
+        # 跑步页常驻徽标绝不能误判成人脸识别弹窗
+        self.assertFalse(ss.is_face_verify_text("还需人脸验证0次"))
+        self.assertFalse(ss.is_face_verify_text("还需人脸验证1次"))
+        self.assertFalse(ss.is_face_verify_text("5号学生公寓入口处(距你340.05米)"))
+        self.assertTrue(ss.is_pause_controls_text("继续 结束"))
+        self.assertTrue(ss.is_pause_controls_text("维续 结束"))
+        self.assertFalse(ss.is_pause_controls_text("长按暂停"))
+        self.assertFalse(ss.is_pause_controls_text("开始乐跑"))
+
+    def test_dimmed_face_dialog_and_pause_red_button_trigger_detection(self):
+        # 构造暗蒙层 + 居中白色弹窗
+        dim = Image.new("RGB", (540, 960), (90, 90, 90))
+        ImageDraw.Draw(dim).rectangle((60, 380, 480, 600), fill=(250, 250, 250))
+        self.assertTrue(ss._has_dimmed_dialog(dim))
+        self.reader.shot = lambda: dim
+        with patch.object(self.reader, "_ocr_boxes", return_value=ss.ocr_boxes([
+                raw_box("本次跑步需要进行人脸验证", 100, 420, 320),
+                raw_box("去验证", 210, 520, 120)])):
+            self.assertIsNone(ss.read_screen_state(self.reader))
+        self.assertTrue(self.reader.face_verify)
+        self.assertIn("需要进行人脸验证", self.reader.face_verify_text)
+
+        # 构造正常亮顶部 + 底部右侧红色「结束」按钮
+        paused_img = Image.new("RGB", (540, 960), (245, 245, 245))
+        ImageDraw.Draw(paused_img).rectangle((290, 860, 510, 940), fill=(235, 75, 75))
+        self.assertFalse(ss._has_dimmed_dialog(paused_img))
+        self.assertTrue(ss._has_pause_red_button(paused_img))
+        self.reader.shot = lambda: paused_img
+        with patch.object(self.reader, "_ocr_boxes", side_effect=[
+                dashboard("1.59", "00:12:30", 0),
+                ss.ocr_boxes([raw_box("5号学生公寓入口处(距你340.05米)", 40, 760, 400)]),
+                ss.ocr_boxes([raw_box("继续", 80, 890, 100), raw_box("结束", 350, 890, 100)])]):
+            st = ss.read_screen_state(self.reader)
+        self.assertIsNotNone(st)
+        self.assertTrue(st.paused)
+        self.assertTrue(self.reader.run_paused)
+        self.assertFalse(self.reader.face_verify)
 
     def test_real_ocr_public_screenshot_at_three_resolutions(self):
         # 使用仓库已有公开配图，不保存截图、不连接 ADB，也不下载模型。

@@ -14,6 +14,7 @@
   "offset_north": 0.0,
   "offset_east": 0.0,
   "mumu_coord": "bd09",
+  "face_action": "pause",
   "auto_start": false,
   "auto_finish": false
 }

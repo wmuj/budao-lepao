@@ -121,6 +121,25 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(stadium["points_wgs"], normalize_stadium_anchors(self.points))
             self.assertEqual(stadium["raw_first_wgs"], self.points[-1])
 
+    def test_track_file_accepts_cli_style_alias_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "track.json")
+            road = [self.start, offset_meters(*self.start, 100, 0), offset_meters(*self.start, 100, 80)]
+            path.write_text(json.dumps({
+                "points": road,
+                "track_coord": "wgs84",
+                "track_mode": "polyline",
+                "track_loop": "back_and_forth",
+                "offset_north": 3.5,
+                "offset_east": -2.0,
+            }), encoding="utf-8")
+            cfg = load_track_config(path)
+            self.assertEqual(cfg["mode"], "polyline")
+            self.assertEqual(cfg["loop"], "back_and_forth")
+            self.assertEqual(cfg["coord_system"], "wgs84")
+            self.assertAlmostEqual(cfg["offset_north_m"], 3.5)
+            self.assertAlmostEqual(cfg["offset_east_m"], -2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

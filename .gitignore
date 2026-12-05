@@ -55,6 +55,8 @@ afternoon_run_*.log
 campus.osm
 .env
 config.json
+console_settings.json
+/docs/verification_20261205/
 yunyundong_config.json
 
 # Personal scheduling entry points (keep local)

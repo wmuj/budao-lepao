@@ -73,8 +73,10 @@
 - **1～5 个打卡点与防误结束**：优先读取顶部打卡数，过滤里程/用时尖峰；连续两次有效读数达标后才自动收尾。
 - **操场与马路双模式**：6 点操场按几何主轴归一化，避免点序导致歪斜；支持小区马路折线、闭合/折返、固定起点与米级微调。
 - **启动自检**：运行前检查分辨率、竖屏、Android/App 版本、ROOT 与定位设置，提前提示常见问题。
+- **人脸验证与手动暂停自动停摇**：检测到「本次跑步需要进行人脸验证」弹窗、人脸活体子页或手动暂停（底部出现「继续 / 结束」）时，自动暂停 MuMu 摇一摇并原地暂停位移（可通过 `--face-action slow` 切为低速微移），验证完成或点击「继续」后自动恢复。
+- **三标签桌面控制台 (`console.py`)**：内置「摇杆 / 路线 / 工具」一体化 GUI（零新增依赖），支持 360° 摇杆、WASD/方向键 8 向组合、空格急停、实时 OCR 仪表盘与打卡点逼近趋势、一键自动寻点（触碰摇杆秒级接管）、高德/OSM/离线网格可视化画路线、窗口防抖后台隐藏、环境自检与离线仿真预演。
 - **配置向导**：`--init-config` 生成本校 `config.json`，命令行参数可覆盖配置，支持双击 `.bat` 启动。
-- **自动化回归**：77 项单元测试覆盖视觉、路线、MuMu 与控制逻辑，另有 11 个离线仿真场景。
+- **自动化回归**：117 项单元测试覆盖视觉、路线、MuMu、控制台与控制逻辑，另有 11 个离线仿真场景；2026-12-05 已完成本机短程联调，详见[复测记录](docs/复测记录_2026-12-05.md)。
 
 ---
 
@@ -108,7 +110,7 @@ $$\vec{v} = - v_{\text{run}} \cdot \frac{\nabla d}{\|\nabla d\|_2}$$
 
 ### 2. RapidOCR 离线视觉异步状态机
 * **痛点突破**：跑步中界面的计时器每秒刷新，Android 原生 `uiautomator dump` 会因等待 Accessibility 空闲而超时被系统 SIGKILL（`rc=137`）。
-* **解决方案**：绕过 UIAutomator，采用 `adb exec-out screencap -p` 直接读取帧缓冲区（Framebuffer），交由本地轻量化 **ONNXRuntime + RapidOCR** 推理引擎，在 150ms 内完成局部仪表盘（里程、用时、打卡点）高精文本抽取，为控制循环提供稳定的感知反馈。
+* **解决方案**：采用 `adb exec-out screencap -p` 读取屏幕，交由本地 **ONNXRuntime + RapidOCR** 解析里程、用时和打卡点。检测图按长边限制为 736 像素，限制推理线程数，避免宽裁剪区被默认设置过度放大。本机正常/暂停截图回放约 1～3 秒，人脸弹窗样本约 0.2 秒；在线延迟还受 ADB 和模拟器负载影响，不承诺固定毫秒级刷新。控制台将截屏开始时间与识别完成时间分别记录，读屏失效时停止运动并清除旧目标。
 
 ### 3. 动态时间补偿与配速闭环控制器
 为保证最终平均配速严格落在高校要求的合格区间（$3'00" \sim 8'00"/\text{km}$，黄金均速 $6'00"/\text{km}$）：
@@ -158,12 +160,14 @@ budao-lepao/
 ├── requirements.txt          # Python 依赖清单
 ├── .gitignore                # 严密防泄露配置 (隔离全部个人凭据与大文件)
 ├── campus_run.py             # 核心生产主控：正交梯度寻优 + 配速闭环 + 异常容错
+├── console.py                # 可视化三标签桌面控制台（摇杆 / 路线 / 工具）
 ├── screen_state.py           # 机器视觉模块：RapidOCR 离线局部截屏解析器
 ├── campus_state.py           # 状态模型：RunState 实体类与数据解析
 ├── campus_run_sim.py         # 仿真平台：内置虚拟时钟的极速离线仿真器
 ├── config.example.json       # 不含个人坐标的配置模板；config.json 仅保留本地
-├── tests/                    # unittest 回归：视觉、收尾、配置、路线、MuMu 与离线仿真
-├── start_campus_run.bat      # Windows 一键执行入口
+├── tests/                    # unittest 回归：视觉、收尾、配置、路线、MuMu、控制台与离线仿真
+├── start_campus_run.bat      # Windows 一键全自动跑入口
+├── start_console.bat         # Windows 一键启动桌面控制台入口
 ├── run_afternoon_once.bat    # 定时调度/自动化任务执行脚本
 ├── start_assistant.py        # 辅助调试启动工具
 ├── assets/                   # 项目说明配图 (完全脱敏)
@@ -176,6 +180,7 @@ budao-lepao/
 │   ├── mumu.py               # MuMu 进程/多路径发现、ADB 兜底、坐标转换与网关定位
 │   ├── sensors.py            # 加速度计脉冲发生器与步频自适应调节
 │   ├── routes.py             # 6 点操场归一化、马路折线/折返与轨迹配置
+│   ├── console_core.py       # 桌面控制台纯逻辑内核（运动引擎/地图投影/路线文档/瓦片缓存）
 │   ├── track.py              # 运动轨迹建模与序列化
 │   └── autolink.py           # 路径连通性检测
 └── tools/                    # 历史单点测试与调试工具集
@@ -224,6 +229,21 @@ python campus_run.py --config config.json --auto-start --auto-finish
 
 也可在自检通过后双击项目根目录的 `start_campus_run.bat`：它会读取 `config.json` 并启用自动起跑/收尾，沿用本校的公里数与打卡数设置。
 
+### 4. 可视化桌面控制台（摇杆 / 路线 / 工具）
+
+除命令行全自动模式外，项目提供零新增依赖的三标签桌面控制台，双击根目录 **`start_console.bat`** 或运行：
+
+```bash
+python console.py                 # 自动连接 MuMu 并开启实时 OCR 仪表盘与人脸/暂停护航
+python console.py --offline       # 离线模式（未开模拟器时也可提前画路线、体检与导出 track.json）
+```
+
+- **摇杆页**：实时读取 App 距离/用时/均速（越界自动变色预警）/已打卡数与目标打卡点逼近趋势（`↓ 靠近 / ↑ 远离`）；支持鼠标 360° 摇杆、WASD/方向键 8 向控制、空格急停、随机变速/自然微抖开关，以及「🧭 自动寻当前打卡点」（触碰摇杆或按方向键瞬间接管）。
+- **路线页**：支持高德底图 / OSM 底图 / 离线网格切换、地点搜索与 GCJ-02/WGS-84/BD-09 坐标跳转；左键画点/拖节点微调、右键删点、滚轮定点缩放，实时渲染折线闭合/单路往返/6 点操场曲线并可一键导出/加载 `track.json` 或沿线巡航。
+- **工具页**：直接读写并热应用 `config.json`（与 `campus_run.py` 完全互通），内置环境风控自检、路线几何体检、11 场景离线仿真预演、GNSS 强制刷新与顶栏「隐藏窗口（防抖后台化）」开关。
+
+重新连接会停止旧动作，取得当前画面后等待重新操作。截图失败或连续未收到有效读数时，控制台停止移动与摇动，并清除失效的仪表盘/目标信息；发生定位发送失败时不累计未成功发送的里程。结束一趟并返回 App 首页后，会重置旧的 OCR 计数，支持同一控制台开始下一趟。
+
 ### 环境要求与防闪退配置
 
 1. **操作系统**：Windows 10 / 11 64位
@@ -252,7 +272,7 @@ python campus_run.py --pace 6.0 --km 2.05 --cps 2 --auto-start --auto-finish
 ```
 
 <details>
-<summary><b>查看完整 CLI 参数（19 项）</b></summary>
+<summary><b>查看完整 CLI 参数（20 项）与 JSON 字段对照</b></summary>
 
 | 参数 | 类型 | 默认值 | 参数含义与作用 |
 | :--- | :---: | :---: | :--- |
@@ -273,8 +293,13 @@ python campus_run.py --pace 6.0 --km 2.05 --cps 2 --auto-start --auto-finish
 | `--fixed-start` / `--no-fixed-start` | `flag` | 操场关闭/马路开启 | 固定起点或显式改为随机起点；可覆盖配置文件 |
 | `--offset-north` / `--offset-east` | `float` | `0.0` | 定位米级微调（正数为向北/向东，负数为向南/向西；也可在 `track.json` 中写 `offset_north_m` / `offset_east_m`） |
 | `--mumu-coord` | `str` | `bd09` | MuMu 模拟器底层虚拟定位坐标系（默认 `bd09`；个别旧版模拟器若整体偏数百米可切换 `gcj02` / `wgs84`） |
+| `--face-action` | `str` | `pause` | 人脸验证期间运动策略：`pause`=停摇一摇并暂停位移（默认）；`slow`=停摇一摇并极低速微移 |
 | `--check` | `flag` | 关闭 | 检查分辨率/竖屏、Android/App 版本、ROOT、Mock 定位、传感器和设备指纹，不启动跑步 |
 | `--skip-check` | `flag` | 关闭 | 跳过启动前自检直接运行 |
+
+> **命令行 / `config.json` / `track.json` 键名对照**（优先级：命令行 > `config.json` > `track.json`）：
+> - `config.json` 键名等于命令行去掉 `--` 并把 `-` 改为 `_`（例如 `--track-mode` → `"track_mode"`、`--track-loop` → `"track_loop"`、`--track-coord` → `"track_coord"`、`--offset-north` → `"offset_north"`）；
+> - `track.json` 只描述轨迹本身，省略了 `track_` 前缀（`"mode"`、`"loop"`、`"coord_system"`、`"offset_north_m"`/`"offset_east_m"`），同时也已兼容写成 `track_mode` / `track_loop`。
 
 </details>
 

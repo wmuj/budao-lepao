@@ -158,13 +158,13 @@ def load_track_config(path, coord_system="gcj02", mode=None, loop=None, fixed_st
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if isinstance(data, dict):
         pts = data.get("points") or data.get("anchors")
-        coord_system = data.get("coord_system") or coord_system
-        file_mode = data.get("mode")
-        file_loop = data.get("loop")
+        coord_system = data.get("coord_system") or data.get("track_coord") or coord_system
+        file_mode = data.get("mode") or data.get("track_mode")
+        file_loop = data.get("loop") or data.get("track_loop")
         file_fixed = data.get("fixed_start")
         corner_radius_m = data.get("corner_radius_m")
-        offset_north_m = float(data.get("offset_north_m", 0.0) or 0.0)
-        offset_east_m = float(data.get("offset_east_m", 0.0) or 0.0)
+        offset_north_m = float(data.get("offset_north_m", data.get("offset_north", 0.0)) or 0.0)
+        offset_east_m = float(data.get("offset_east_m", data.get("offset_east", 0.0)) or 0.0)
     else:
         pts = data
         file_mode = file_loop = file_fixed = corner_radius_m = None
