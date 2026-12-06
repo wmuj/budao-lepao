@@ -15,8 +15,9 @@
 **⚡️ 告别黑产抓包逆向 · 基于计算机视觉闭环与空间数值梯度的物理级全自主校园跑步机器人 ⚡️**
 
 [💡 项目初衷](#-项目初衷) •
-[📸 运行效果](#-实机运行效果) •
-[✨ 近期升级](#-v22-核心特性) •
+[🖥️ 桌面控制台预览](#-桌面控制台实景预览v22-pro) •
+[📱 实机运行效果](#-移动端实机运行效果) •
+[✨ v2.2 特性](#-v22-核心特性) •
 [🧠 核心算法原理](#-核心算法与技术创新) •
 [🏗️ 系统架构](#-系统工程架构) •
 [🚀 快速上手](#-快速上手) •
@@ -39,7 +40,36 @@
 
 ---
 
-## 📸 实机运行效果
+## 🖥️ 桌面控制台实景预览（v2.2 Pro）
+
+> 双击根目录 **`start_console.bat`** 即可启动（零新增依赖），支持**卫星实景实时轨迹、右下角悬浮 360° 摇杆、平缓变速与自定义配速档位、人脸/暂停 0 延迟自动停摇**以及可视化画线体检：
+
+<div align="center">
+  <table style="margin: 0 auto; border-collapse: collapse; text-align: center;">
+    <thead>
+      <tr style="background-color: #f6f8fa;">
+        <th align="center" width="50%"><b>🛰️ 摇杆页：高德卫星图实时轨迹 + 悬浮摇杆 + 平缓变速</b></th>
+        <th align="center" width="50%"><b>🗺️ 路线页：卫星图可视化打点 + 6点操场/马路曲线体检</b></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td align="center"><img src="assets/console_joystick.png" width="460" alt="桌面控制台摇杆与卫星图实时轨迹"/></td>
+        <td align="center"><img src="assets/console_route.png" width="460" alt="桌面控制台卫星图路线规划与体检"/></td>
+      </tr>
+      <tr>
+        <td align="center"><sub>高德卫星+路网实时底图 · 荧光绿已跑轨迹高亮 · 抗抖动 OCR 仪表盘<br/>运行中缓慢加减速过渡 · 四档配速右键/点击自定义 · 人脸/暂停秒停摇</sub></td>
+        <td align="center"><sub>左键画点/拖节点微调 · 支持 6 点操场主轴归一化与马路闭合/折返<br/>一键导出 <code>track.json</code> 与命令行 <code>campus_run.py</code> 完全互通</sub></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<sub>注：上方预览使用公开示范地标渲染，不含任何个人位置与账号数据。</sub>
+
+---
+
+## 📱 移动端实机运行效果
 
 <div align="center">
   <table style="margin: 0 auto; border-collapse: collapse; text-align: center;">
@@ -171,6 +201,8 @@ budao-lepao/
 ├── run_afternoon_once.bat    # 定时调度/自动化任务执行脚本
 ├── start_assistant.py        # 辅助调试启动工具
 ├── assets/                   # 项目说明配图 (完全脱敏)
+│   ├── console_joystick.png  # v2.2 桌面控制台：卫星图实时轨迹与摇杆页
+│   ├── console_route.png     # v2.2 桌面控制台：卫星图可视化画线与体检页
 │   ├── running_progress.png  # 寻路中截屏
 │   ├── run_result_metrics.png# 配速结算图
 │   └── run_track_map.png     # 轨迹成果图
