@@ -320,7 +320,8 @@ class MuMuGateway:
         if not self.manager_path or not os.path.exists(self.manager_path):
             raise RuntimeError("未找到 MuMuManager.exe，请确认已安装 MuMu 模拟器")
         out = subprocess.run([self.manager_path, *args], capture_output=True, text=True,
-                             encoding="utf-8", errors="replace", timeout=timeout)
+                             encoding="utf-8", errors="replace", timeout=timeout,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         text = (out.stdout or "") + (out.stderr or "")
         if out.returncode != 0:
             raise RuntimeError("MuMuManager 失败: %s" % text.strip())

@@ -233,6 +233,68 @@ class WatcherLifecycleTests(unittest.TestCase):
         self.assertFalse(reader.run_paused)
         self.assertIsNone(reader.last_img)
 
+    def test_single_frame_miss_in_map_run_does_not_pause_feeder_or_twitch_pace(self):
+        app = self.make_app()
+        app.client.adb_shell.return_value = "topResumedActivity=ActivityRecord{com.lptiyu.tanke/.activities.run.MapRunActivity}"
+        app._ocr_display_state = app._ocr_state
+        stop = threading.Event()
+        calls = 0
+
+        def fake_read(_reader):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return None  # 偶发单帧漏识
+            if calls == 2:
+                return state(distance=95.0)
+            stop.set()
+            return state(distance=95.0)
+
+        with patch.object(console, "read_screen_state", side_effect=fake_read):
+            app._ocr_loop(stop)
+        self.assertIsNone(app.engine.snapshot().hold_reason)
+        self.assertIsNotNone(app._ocr_display_state)
+        self.assertAlmostEqual(app._ocr_display_state.cp_dist_m, 95.0)
+
+    def test_online_dashboard_never_falls_back_to_target_speed_presets(self):
+        import tempfile
+        import tkinter as tk
+        from pathlib import Path
+
+        try:
+            root = tk.Tk()
+            root.withdraw()
+        except tk.TclError as exc:
+            self.skipTest("Tk GUI display unavailable: %s" % exc)
+
+        with tempfile.TemporaryDirectory() as td:
+            app = console.LepaoConsoleApp(root, config_path=Path(td) / "config.json", offline=True)
+            try:
+                app.offline = False
+                app._connected = True
+                app._set_speed_value(2.22)  # 7'30"
+                app.engine.set_joystick(0.0, 1.0)
+                app.engine.step()
+                # 在线模式尚未读到或已清空 OCR 时，顶部配速必须显示 "--"，绝不能抽搐成下方 7'30"
+                app._invalidate_ocr("等待读屏", clear_display=True)
+                app._ui_tick()
+                self.assertEqual(app.var_dash_pace.get(), "--")
+                # 拿到一次有效 App 均速后，即使 _ocr_state 短暂缺失，顶部配速仍稳定保留原值
+                real_st = RunState(2240.0, 848, 2, "", "", None, None, "")
+                with app._ocr_lock:
+                    app._ocr_state = real_st
+                    app._ocr_display_state = real_st
+                    app._ocr_stamp = time.monotonic()
+                    app._ocr_received_at = time.monotonic()
+                app._ui_tick()
+                self.assertEqual(app.var_dash_pace.get(), "6'18\"")
+                with app._ocr_lock:
+                    app._ocr_state = None
+                app._ui_tick()
+                self.assertEqual(app.var_dash_pace.get(), "6'18\"")
+            finally:
+                app.on_close()
+
 
 class StepFeederLifecycleTests(unittest.TestCase):
     def test_thread_can_stop_join_and_restart_as_new_instance(self):

@@ -203,6 +203,30 @@ class ScreenStateTests(unittest.TestCase):
             boxes = self.reader._ocr_boxes(self.img, (800, 300, 1000, 460), normalize_size=(100, 80))
         self.assertEqual(boxes[0].box, (840, 380, 920, 460))
 
+    def test_pad_aspect_digit_crop_preserves_ratio_and_filters_punched_spike(self):
+        # 等比留白缩放：在居中画布内识别到的框应还原到原始裁剪区域内部
+        with patch.object(ss, "_ocr", return_value=lambda img: ([raw_box("2", 64, 40, 32, 48)], None)):
+            boxes = self.reader._ocr_boxes(self.img, (860, 290, 940, 360), normalize_size=(160, 128), pad_aspect=True)
+        self.assertEqual(len(boxes), 1)
+        x1, y1, x2, y2 = boxes[0].box
+        self.assertGreaterEqual(x1, 860)
+        self.assertLessEqual(x2, 940)
+        self.assertGreaterEqual(y1, 290)
+        self.assertLessEqual(y2, 360)
+
+        # 单帧把已打卡数从 2 误识为 7（如 2 -> 7 -> 2），应稳定过滤为 2
+        with patch.object(self.reader, "shot", return_value=self.img), \
+                patch.object(self.reader, "_ocr_boxes", side_effect=[
+                    dashboard("2.20", "00:13:50", 2), [],
+                    dashboard("2.22", "00:13:58", 7), [],
+                    dashboard("2.24", "00:14:08", 2), [],
+                ]), \
+                patch.object(ss.time, "monotonic", side_effect=[10.0, 18.0, 28.0]):
+            s1 = ss.read_screen_state(self.reader)
+            s2 = ss.read_screen_state(self.reader)
+            s3 = ss.read_screen_state(self.reader)
+        self.assertEqual([s1.punched, s2.punched, s3.punched], [2, 2, 2])
+
     def test_ocr_checkmark_counts_completed_row(self):
         with patch.object(self.reader, "_ocr_boxes", return_value=ss.ocr_boxes([
                 raw_box("✔图书馆", 140, 1400, 400), raw_box("体育馆（距您30m）", 140, 1500, 500)])):

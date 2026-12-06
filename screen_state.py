@@ -255,6 +255,9 @@ class ScreenReader:
         self._last_valid_at = None
         self.stats_valid = False
         self.stats_punched = None
+        self._last_punched = None
+        self._pending_punched = None
+        self._pending_punched_streak = 0
 
     def shot(self) -> Image.Image:
         out = subprocess.run([self.adb, "-s", self.serial, "exec-out", "screencap", "-p"],
@@ -274,17 +277,46 @@ class ScreenReader:
         self.screen_size = img.size
         return img
 
-    def _ocr_boxes(self, img: Image.Image, box=None, *, normalize_size=None):
+    def _ocr_boxes(self, img: Image.Image, box=None, *, normalize_size=None, pad_aspect: bool = False):
         box = box or (0, 0, *img.size)
         crop = img.crop(box)
+        orig_w, orig_h = crop.size
+        ox = oy = 0.0
         if normalize_size:
-            crop = crop.resize(normalize_size)
+            nw, nh = normalize_size
+            if pad_aspect and orig_w > 0 and orig_h > 0:
+                margin = max(6, min(nw, nh) // 10)
+                avail_w = max(1, nw - 2 * margin)
+                avail_h = max(1, nh - 2 * margin)
+                scale = min(avail_w / orig_w, avail_h / orig_h)
+                rw = max(1, round(orig_w * scale))
+                rh = max(1, round(orig_h * scale))
+                resized = crop.resize((rw, rh), Image.BICUBIC)
+                canvas = Image.new("RGB", (nw, nh), (255, 255, 255))
+                ox = (nw - rw) / 2.0
+                oy = (nh - rh) / 2.0
+                canvas.paste(resized, (round(ox), round(oy)))
+                crop = canvas
+                sx = orig_w / rw
+                sy = orig_h / rh
+            else:
+                crop = crop.resize(normalize_size)
+                sx = orig_w / crop.width
+                sy = orig_h / crop.height
+        else:
+            sx = (box[2] - box[0]) / max(1, crop.width)
+            sy = (box[3] - box[1]) / max(1, crop.height)
         with _OCR_LOCK:
             res, _ = _ocr()(crop)
-        sx, sy = (box[2] - box[0]) / crop.width, (box[3] - box[1]) / crop.height
-        return [OCRBox(b.text, (box[0] + b.box[0] * sx, box[1] + b.box[1] * sy,
-                                box[0] + b.box[2] * sx, box[1] + b.box[3] * sy), b.score)
-                for b in ocr_boxes(res)]
+        out = []
+        for b in ocr_boxes(res):
+            x1 = box[0] + max(0.0, b.box[0] - ox) * sx
+            y1 = box[1] + max(0.0, b.box[1] - oy) * sy
+            x2 = box[0] + max(0.0, b.box[2] - ox) * sx
+            y2 = box[1] + max(0.0, b.box[3] - oy) * sy
+            if x2 > x1 and y2 > y1:
+                out.append(OCRBox(b.text, (x1, y1, x2, y2), b.score))
+        return out
 
     def _ocr_crop(self, img: Image.Image, box) -> list[str]:
         """保留旧调用方式：传入像素区域，返回文本列表。"""
@@ -321,7 +353,7 @@ class ScreenReader:
                 top = max(0, round(label.box[1] - max(label.height * 3.15, img.height * 0.065)))
                 box = (max(0, round(label.center[0] - half_width)), top,
                        min(img.width, round(label.center[0] + half_width)), round(label.box[1]))
-                digits = self._ocr_boxes(img, box, normalize_size=(160, 128))
+                digits = self._ocr_boxes(img, box, normalize_size=(160, 128), pad_aspect=True)
                 self.stats_punched = parse_punched(boxes + digits, img.size)
                 break
         distance_m = elapsed_s = None
@@ -407,6 +439,31 @@ class ScreenReader:
         name, cp_dist, pending, _ = self.point_info(img)
         return name, cp_dist, pending
 
+    def _stabilize_punched(self, top_punched: int | None, bottom_punched: int) -> int:
+        """过滤单帧把顶部斜体数字误识成高位跳变（如 2 误识为 7）的异常读数。"""
+        raw = top_punched if top_punched is not None else bottom_punched
+        if self._last_punched is None:
+            if top_punched is not None and top_punched > 5 and 0 < bottom_punched <= 5:
+                raw = bottom_punched
+            self._last_punched = raw
+            self._pending_punched = None
+            self._pending_punched_streak = 0
+            return raw
+
+        # 单帧骤增 >= 2（例如 2 -> 7）极可能是斜体单数字误识，需连续两帧一致确认
+        if raw - self._last_punched >= 2:
+            if self._pending_punched == raw:
+                self._pending_punched_streak += 1
+            else:
+                self._pending_punched = raw
+                self._pending_punched_streak = 1
+            if self._pending_punched_streak < 2:
+                return self._last_punched
+        self._last_punched = raw
+        self._pending_punched = None
+        self._pending_punched_streak = 0
+        return raw
+
     def detect_face_verify(self, img=None) -> str | None:
         """检查中部弹窗区是否出现人脸验证提示或活体文案。"""
         img = img if img is not None else self.shot()
@@ -471,7 +528,7 @@ def read_screen_state(reader: ScreenReader):
                 reader.face_verify_text = face_txt
         return None
     name, cp_dist, pending, bottom_punched = reader.point_info(img)
-    punched = reader.stats_punched if reader.stats_punched is not None else bottom_punched
+    punched = reader._stabilize_punched(reader.stats_punched, bottom_punched)
     control = ""
     if _has_pause_red_button(img) and reader.detect_paused(img):
         reader.run_paused = True

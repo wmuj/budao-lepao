@@ -10,14 +10,18 @@ import unittest
 
 import campus_run
 from lepao.console_core import (
+    DEFAULT_SPEED_PRESETS,
     FACE_SLOW_SPEED_MS,
     ConsoleSettings,
     MapProjection,
     MotionEngine,
     RouteDocument,
+    TileCache,
+    format_pace_min_str,
     keys_to_bearing,
     pace_min_to_speed,
     parse_lat_lon_pair,
+    parse_pace_input,
     speed_to_pace_str,
     vector_to_bearing_strength,
 )
@@ -76,6 +80,14 @@ class ConsoleHelperTests(unittest.TestCase):
         self.assertEqual(speed_to_pace_str(0.0), "--")
         self.assertAlmostEqual(pace_min_to_speed(6.0), 1000.0 / 360.0, places=4)
         self.assertEqual(pace_min_to_speed(1.0), 5.5)
+        self.assertEqual(format_pace_min_str(7.5), "7'30\"")
+        self.assertAlmostEqual(parse_pace_input("6'30\""), 6.5, places=4)
+        self.assertAlmostEqual(parse_pace_input("5:15"), 5.25, places=4)
+        self.assertAlmostEqual(parse_pace_input("6.0"), 6.0, places=4)
+        with self.assertRaises(ValueError):
+            parse_pace_input("1'00\"")
+        with self.assertRaises(ValueError):
+            parse_pace_input("5:75")
 
     def test_joystick_vector_to_bearing_and_strength(self):
         self.assertEqual(vector_to_bearing_strength(0.05, 0.05), (None, 0.0))
@@ -127,6 +139,8 @@ class ConsoleSettingsAndRouteTests(unittest.TestCase):
                 face_action="slow",
                 tick_interval_s=0.3,
                 jitter_ratio=0.15,
+                speed_ramp_rate=0.12,
+                speed_presets=[("热身", 7.25), ("巡航", 6.1), ("提速", 4.8), ("冲刺", 4.0)],
             )
             s.save(cfg_path, extra_path)
             # campus_run._validate_config 严格拒绝未知字段，直接调用 parse_args 验证 100% 互通
@@ -142,6 +156,33 @@ class ConsoleSettingsAndRouteTests(unittest.TestCase):
             self.assertEqual(reloaded.vm_index, 1)
             self.assertAlmostEqual(reloaded.tick_interval_s, 0.3)
             self.assertAlmostEqual(reloaded.jitter_ratio, 0.15)
+            self.assertAlmostEqual(reloaded.speed_ramp_rate, 0.12)
+            self.assertEqual(reloaded.speed_presets[0][0], "热身")
+            self.assertAlmostEqual(reloaded.speed_presets[0][1], 7.25, places=3)
+
+    def test_tile_cache_composites_satellite_and_label_layers(self):
+        from PIL import Image
+        from unittest import mock
+
+        base = Image.new("RGBA", (256, 256), (20, 40, 20, 255))
+        overlay = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+        overlay.putpixel((10, 10), (255, 255, 255, 255))
+
+        tc = TileCache()
+        with mock.patch.object(tc, "_download_image", side_effect=[base, overlay]):
+            tc._fetch(("amap_sat", 17, 1, 2), None)
+        tile = tc._cache.get(("amap_sat", 17, 1, 2))
+        self.assertIsNotNone(tile)
+        self.assertEqual(tile.mode, "RGB")
+        self.assertEqual(tile.getpixel((10, 10)), (255, 255, 255))
+        self.assertEqual(tile.getpixel((0, 0)), (20, 40, 20))
+
+        # 叠层注记下载失败时仍保留卫星影像底图
+        with mock.patch.object(tc, "_download_image", side_effect=[base, RuntimeError("label timeout")]):
+            tc._fetch(("amap_sat", 17, 3, 4), None)
+        fallback = tc._cache.get(("amap_sat", 17, 3, 4))
+        self.assertIsNotNone(fallback)
+        self.assertEqual(fallback.getpixel((0, 0)), (20, 40, 20))
 
     def test_route_document_polyline_save_load_and_inspect(self):
         p0 = (31.6390, 118.8967)
@@ -356,6 +397,41 @@ class MotionEngineTests(unittest.TestCase):
         self.assertEqual(snap.moved_m, 0.0)
         self.assertEqual(len(eng.trail), 1)
 
+    def test_speed_change_while_running_ramps_gradually(self):
+        clock = FakeClock()
+        eng = MotionEngine(
+            client=FakeClient(), start_lat=31.6390, start_lon=118.8967,
+            feeder=FakeFeeder(), clock=clock, rng=random.Random(9),
+            speed_ramp_rate=0.20,
+        )
+        eng.random_speed = False
+        eng.natural_sway = False
+        eng.set_speed(2.22)  # 7'30"
+        eng.set_joystick(0.0, 1.0)
+        clock.advance(1.0)
+        snap0 = eng.step()
+        self.assertAlmostEqual(snap0.speed_ms, 2.22, places=3)
+
+        # 运行中从慢跑 7'30" 切到快跑 4'30" (3.70 m/s)：1 秒后应缓慢加速到 2.42 m/s 而非瞬时跳变
+        eng.set_speed(3.70)
+        clock.advance(1.0)
+        snap1 = eng.step()
+        self.assertAlmostEqual(snap1.speed_ms, 2.42, places=3)
+        self.assertAlmostEqual(snap1.ramped_speed_ms, 2.42, places=3)
+        self.assertAlmostEqual(snap1.target_speed_ms, 3.70, places=3)
+
+        # 持续推进最终平滑收敛到目标速度 3.70 m/s
+        for _ in range(10):
+            clock.advance(1.0)
+            snap2 = eng.step()
+        self.assertAlmostEqual(snap2.speed_ms, 3.70, places=3)
+
+        # 切回慢跑同样缓慢减速，不发生阶跃
+        eng.set_speed(2.22)
+        clock.advance(1.0)
+        snap3 = eng.step()
+        self.assertAlmostEqual(snap3.speed_ms, 3.50, places=3)
+
 
 class ConsoleGuiSmokeTests(unittest.TestCase):
     def test_console_gui_initializes_and_handles_basic_interactions(self):
@@ -400,6 +476,22 @@ class ConsoleGuiSmokeTests(unittest.TestCase):
                 # 验证按钮禁用了键盘焦点（防止空格急停误触按钮）
                 for btn in app._dir_buttons.values():
                     self.assertEqual(str(btn.cget("takefocus")), "0")
+                for btn in app._preset_buttons:
+                    self.assertEqual(str(btn.cget("takefocus")), "0")
+
+                # 验证右下角摇杆命中与卫星图空白处拖拽互不干扰
+                cx, cy = app._joy_center
+                app._on_joy_press(type("E", (), {"x": cx + 25, "y": cy})())
+                self.assertTrue(app._joy_dragging)
+                self.assertEqual(app.engine.snapshot().mode, "joystick")
+                app._on_joy_release(None)
+                app._on_joy_press(type("E", (), {"x": 20, "y": 20})())
+                self.assertFalse(app._joy_dragging)
+                self.assertIsNotNone(app._joy_pan_anchor)
+                self.assertFalse(app.var_joy_follow.get())
+                app._on_joy_release(None)
+                app.center_joy_on_current()
+                self.assertTrue(app.var_joy_follow.get())
 
                 # 验证 NaN / Inf 无法绕过校验污染 config.json
                 from unittest import mock

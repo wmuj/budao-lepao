@@ -49,6 +49,14 @@ DEFAULT_START_LON = 118.896724
 MIN_SPEED_MS = 1.0
 MAX_SPEED_MS = 5.5
 FACE_SLOW_SPEED_MS = 0.65
+DEFAULT_SPEED_RAMP_RATE = 0.16  # 运行中平滑变速最大加速度 (m/s^2)，约 3.5s 从 7'30" 过渡到 6'00"
+
+DEFAULT_SPEED_PRESETS: tuple[tuple[str, float], ...] = (
+    ("慢跑", 7.5),
+    ("标准", 6.0),
+    ("快跑", 4.5),
+    ("补速", 3.0 + 50.0 / 60.0),
+)
 
 # 8 方向按键/按钮标准方位角（度，正北=0，顺时针）
 DIRECTION_BEARINGS = {
@@ -62,8 +70,15 @@ DIRECTION_BEARINGS = {
     "NW": 315.0,
 }
 
-# 高德与 OSM 公开矢量瓦片（按需异步拉取，失败自动回退离线网格）
+# 高德卫星（含路网注记叠层）、高德街道与 OSM 公开瓦片（按需异步拉取，失败自动回退离线网格）
 TILE_SOURCES = {
+    "amap_sat": (
+        (
+            "https://webst01.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}",
+            "https://webst01.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}",
+        ),
+        "gcj02",
+    ),
     "amap": (
         "https://webrd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}",
         "gcj02",
@@ -92,6 +107,41 @@ def pace_min_to_speed(pace_min_km: float) -> float:
     if not math.isfinite(pace_min_km) or pace_min_km <= 0:
         return 1000.0 / 360.0
     return max(MIN_SPEED_MS, min(MAX_SPEED_MS, 1000.0 / (pace_min_km * 60.0)))
+
+
+def format_pace_min_str(pace_min_km: float) -> str:
+    """将分钟/公里数值格式化为配速文本（如 7.5 -> 7'30\"）。"""
+    if not math.isfinite(pace_min_km) or pace_min_km <= 0:
+        return "--"
+    total_s = int(round(pace_min_km * 60.0))
+    mins, secs = divmod(max(1, total_s), 60)
+    return "%d'%02d\"" % (mins, secs)
+
+
+def parse_pace_input(text: str) -> float:
+    """解析用户输入的配速（支持 6'30\" / 6:30 / 6.5），返回分钟/公里并校验合法速度范围。"""
+    s = str(text or "").strip().replace("′", "'").replace("’", "'").replace("：", ":").replace("″", "\"").replace("”", "\"")
+    s = s.replace("/km", "").replace("min/km", "").strip()
+    if not s:
+        raise ValueError("配速不能为空")
+    if "'" in s or ":" in s:
+        sep = "'" if "'" in s else ":"
+        parts = s.split(sep, 1)
+        mins = int(parts[0].strip())
+        sec_part = parts[1].replace("\"", "").strip()
+        secs = float(sec_part) if sec_part else 0.0
+        if mins < 0 or not (0.0 <= secs < 60.0):
+            raise ValueError("配速秒数需在 0～59 之间：%r" % text)
+        pace_min = mins + secs / 60.0
+    else:
+        pace_min = float(s)
+    if not math.isfinite(pace_min) or pace_min <= 0:
+        raise ValueError("配速必须为正数：%r" % text)
+    min_pace = 1000.0 / (MAX_SPEED_MS * 60.0)
+    max_pace = 1000.0 / (MIN_SPEED_MS * 60.0)
+    if not (min_pace - 0.05 <= pace_min <= max_pace + 0.05):
+        raise ValueError("配速需在 %s～%s 之间" % (format_pace_min_str(min_pace), format_pace_min_str(max_pace)))
+    return max(min_pace, min(max_pace, pace_min))
 
 
 def vector_to_bearing_strength(dx: float, dy_up: float, deadzone: float = 0.12) -> tuple[float | None, float]:
@@ -165,6 +215,14 @@ class ConsoleSettings:
     face_action: str = "pause"
     tick_interval_s: float = 0.25
     jitter_ratio: float = 0.12
+    speed_ramp_rate: float = DEFAULT_SPEED_RAMP_RATE
+    speed_presets: list[tuple[str, float]] | None = None
+
+    def __post_init__(self):
+        if not self.speed_presets:
+            self.speed_presets = list(DEFAULT_SPEED_PRESETS)
+        else:
+            self.speed_presets = [(str(lbl), float(pm)) for lbl, pm in self.speed_presets]
 
     @classmethod
     def load(cls, config_path: str | Path, console_extra_path: str | Path | None = None) -> "ConsoleSettings":
@@ -216,6 +274,26 @@ class ConsoleSettings:
                             cfg.tick_interval_s = max(0.10, min(1.0, float(extra["tick_interval_s"])))
                         if extra.get("jitter_ratio") is not None:
                             cfg.jitter_ratio = max(0.0, min(0.35, float(extra["jitter_ratio"])))
+                        if extra.get("speed_ramp_rate") is not None:
+                            cfg.speed_ramp_rate = max(0.0, min(2.0, float(extra["speed_ramp_rate"])))
+                        raw_presets = extra.get("speed_presets")
+                        if isinstance(raw_presets, list) and len(raw_presets) == 4:
+                            parsed_presets = []
+                            for idx, item in enumerate(raw_presets):
+                                if isinstance(item, dict):
+                                    lbl = str(item.get("label") or DEFAULT_SPEED_PRESETS[idx][0]).strip()[:8]
+                                    pm = float(item["pace_min"])
+                                elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                                    lbl = str(item[0] or DEFAULT_SPEED_PRESETS[idx][0]).strip()[:8]
+                                    pm = float(item[1])
+                                else:
+                                    raise ValueError("invalid preset")
+                                min_p = 1000.0 / (MAX_SPEED_MS * 60.0)
+                                max_p = 1000.0 / (MIN_SPEED_MS * 60.0)
+                                if math.isfinite(pm) and min_p - 0.05 <= pm <= max_p + 0.05:
+                                    parsed_presets.append((lbl or DEFAULT_SPEED_PRESETS[idx][0], max(min_p, min(max_p, pm))))
+                            if len(parsed_presets) == 4:
+                                cfg.speed_presets = parsed_presets
                 except Exception:
                     pass
         return cfg
@@ -261,6 +339,11 @@ class ConsoleSettings:
                 json.dumps({
                     "tick_interval_s": round(max(0.10, min(1.0, float(self.tick_interval_s))), 3),
                     "jitter_ratio": round(max(0.0, min(0.35, float(self.jitter_ratio))), 3),
+                    "speed_ramp_rate": round(max(0.0, min(2.0, float(self.speed_ramp_rate))), 3),
+                    "speed_presets": [
+                        {"label": str(lbl), "pace_min": round(float(pm), 4)}
+                        for lbl, pm in (self.speed_presets or DEFAULT_SPEED_PRESETS)
+                    ],
                 }, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
@@ -485,9 +568,9 @@ class MapProjection:
 
 
 class TileCache:
-    """线程安全的异步地图瓦片缓存；离线或下载失败时静默返回 None，绝不阻塞 UI。"""
+    """线程安全的异步地图瓦片缓存；支持单层与卫星+路网双层合成，离线静默返回 None。"""
 
-    def __init__(self, max_entries: int = 192, timeout: float = 3.5):
+    def __init__(self, max_entries: int = 288, timeout: float = 4.0):
         self.max_entries = max_entries
         self.timeout = timeout
         self._cache: dict[tuple[str, int, int, int], Image.Image] = {}
@@ -495,7 +578,7 @@ class TileCache:
         self._failed_until: dict[tuple[str, int, int, int], float] = {}
         self._lock = threading.Lock()
         self._opener = urllib.request.build_opener()
-        self._opener.addheaders = [("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LepaoConsole/2.1")]
+        self._opener.addheaders = [("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LepaoConsole/2.2")]
 
     def get_tile(self, source: str, z: int, x: int, y: int, on_ready=None) -> Image.Image | None:
         if source not in TILE_SOURCES:
@@ -511,15 +594,29 @@ class TileCache:
         threading.Thread(target=self._fetch, args=(key, on_ready), daemon=True).start()
         return None
 
+    def _download_image(self, url: str, mode: str = "RGB") -> Image.Image:
+        with self._opener.open(url, timeout=self.timeout) as resp:
+            data = resp.read()
+        return Image.open(io.BytesIO(data)).convert(mode)
+
     def _fetch(self, key, on_ready) -> None:
         source, z, x, y = key
         url_tpl, _ = TILE_SOURCES[source]
-        url = url_tpl.format(z=z, x=x, y=y)
         img = None
         try:
-            with self._opener.open(url, timeout=self.timeout) as resp:
-                data = resp.read()
-            img = Image.open(io.BytesIO(data)).convert("RGB")
+            if isinstance(url_tpl, (tuple, list)):
+                base = self._download_image(url_tpl[0].format(z=z, x=x, y=y), mode="RGBA")
+                for overlay_tpl in url_tpl[1:]:
+                    try:
+                        overlay = self._download_image(overlay_tpl.format(z=z, x=x, y=y), mode="RGBA")
+                        if overlay.size == base.size:
+                            base = Image.alpha_composite(base, overlay)
+                    except Exception:
+                        # 透明路网注记拉取偶发失败时保留卫星影像底图
+                        pass
+                img = base.convert("RGB")
+            else:
+                img = self._download_image(url_tpl.format(z=z, x=x, y=y), mode="RGB")
         except Exception:
             img = None
         with self._lock:
@@ -581,15 +678,16 @@ class EngineSnapshot:
     steps: int
     random_speed: bool
     natural_sway: bool
+    ramped_speed_ms: float = 0.0
 
 
 class MotionEngine:
-    """支持 360° 摇杆、路线自动巡航、动静同步步频、人脸/暂停自动刹停的统一控制核心。"""
+    """支持 360° 摇杆、路线自动巡航、动静同步步频、缓慢变速过渡与人脸/暂停自动护航的统一控制核心。"""
 
     def __init__(self, client=None, start_lat: float = DEFAULT_START_LAT, start_lon: float = DEFAULT_START_LON,
                  tick_interval_s: float = 0.25, jitter_ratio: float = 0.12,
                  face_action: str = "pause", feeder=None, logger=None,
-                 clock=None, rng=None):
+                 clock=None, rng=None, speed_ramp_rate: float = DEFAULT_SPEED_RAMP_RATE):
         self.client = client
         self.lat = float(start_lat)
         self.lon = float(start_lon)
@@ -597,6 +695,7 @@ class MotionEngine:
         self.start_lon = float(start_lon)
         self.tick_interval_s = max(0.10, min(1.0, float(tick_interval_s)))
         self.jitter_ratio = max(0.0, min(0.35, float(jitter_ratio)))
+        self.speed_ramp_rate = max(0.0, min(2.0, float(speed_ramp_rate)))
         self.face_action = face_action if face_action in ("pause", "slow") else "pause"
         self.log = logger or (lambda _s: None)
         self._clock = clock or time
@@ -606,6 +705,7 @@ class MotionEngine:
         self._hold_reason: str | None = None
         self.bearing = 0.0
         self.target_speed_ms = 2.8
+        self._base_speed_ms = self.target_speed_ms
         self.current_speed_ms = 0.0
         self.joystick_strength = 0.0
         self.random_speed = True
@@ -731,9 +831,31 @@ class MotionEngine:
             self.start_lat = float(lat)
             self.start_lon = float(lon)
 
-    def set_speed(self, speed_ms: float) -> None:
+    def clear_trail(self) -> None:
+        with self._lock:
+            self.trail = [(self.lat, self.lon)]
+
+    def set_speed(self, speed_ms: float, instant: bool = False) -> None:
+        """更新目标速度；运行中按 speed_ramp_rate 缓慢平滑过渡，待机或显式 instant 时直接对齐。"""
         with self._lock:
             self.target_speed_ms = max(MIN_SPEED_MS, min(MAX_SPEED_MS, float(speed_ms)))
+            if instant or self.mode == "idle" or self.speed_ramp_rate <= 0.0:
+                self._base_speed_ms = self.target_speed_ms
+
+    def _ramp_speed(self, desired_v: float, dt: float) -> float:
+        """限制单位时间内的速度变化率，避免切档/拖滑块时发生瞬时配速跳变。"""
+        if self.speed_ramp_rate <= 0.0 or dt <= 0.0:
+            self._base_speed_ms = desired_v
+            return desired_v
+        diff = desired_v - self._base_speed_ms
+        max_step = self.speed_ramp_rate * dt
+        if abs(diff) <= max_step:
+            self._base_speed_ms = desired_v
+        elif diff > 0.0:
+            self._base_speed_ms += max_step
+        else:
+            self._base_speed_ms -= max_step
+        return self._base_speed_ms
 
     def set_joystick(self, bearing_deg: float | None, strength: float = 1.0, cancel_event=None) -> None:
         """设置摇杆方向；一旦操作摇杆，自动从路线巡航无缝切为手控摇杆。"""
@@ -745,6 +867,7 @@ class MotionEngine:
                     self.mode = "idle"
                     self.joystick_strength = 0.0
                     self.current_speed_ms = 0.0
+                    self._base_speed_ms = self.target_speed_ms
                     self._pause_feeder()
                 return
             was_route = (self.mode == "route")
@@ -753,12 +876,14 @@ class MotionEngine:
             self.bearing = float(bearing_deg) % 360.0
             self.joystick_strength = max(0.15, min(1.0, float(strength)))
             if was_idle:
+                self._base_speed_ms = max(MIN_SPEED_MS * 0.5, self.target_speed_ms * self.joystick_strength)
                 self._last_tick = self._clock.monotonic()
             if was_route:
                 self.log("摇杆接管控制：已切换为手动方向 %.0f°" % self.bearing)
 
     def start_route(self, route, target_km: float | None = None, snap_to_start: bool = False) -> None:
         with self._lock:
+            was_idle = (self.mode == "idle")
             self._route = route
             self._route_target_m = float(target_km) * 1000.0 if (target_km and target_km > 0) else None
             self._route_run_m = 0.0
@@ -766,6 +891,8 @@ class MotionEngine:
                 self._route_dist = 0.0
                 lat, lon = route.position_at(0.0)
                 self.set_position(lat, lon, push_to_client=True, reset_trail=False)
+            if was_idle:
+                self._base_speed_ms = self.target_speed_ms
             self.mode = "route"
             self._last_tick = self._clock.monotonic()
             self.log("开始沿路线自动巡航（单圈 %.1f m，目标速度 %.2f m/s · %s）" % (
@@ -782,6 +909,7 @@ class MotionEngine:
             self.mode = "idle"
             self.joystick_strength = 0.0
             self.current_speed_ms = 0.0
+            self._base_speed_ms = self.target_speed_ms
             self._pause_feeder()
             self._last_tick = self._clock.monotonic()
             if was_moving and not quiet:
@@ -862,7 +990,8 @@ class MotionEngine:
                 return self.snapshot()
 
             if self.mode == "joystick":
-                base_v = max(MIN_SPEED_MS * 0.5, self.target_speed_ms * self.joystick_strength)
+                desired_v = max(MIN_SPEED_MS * 0.5, self.target_speed_ms * self.joystick_strength)
+                base_v = self._ramp_speed(desired_v, dt)
                 v = self._effective_speed(base_v)
                 b = self._effective_bearing(self.bearing)
                 dist_m = v * dt
@@ -878,7 +1007,8 @@ class MotionEngine:
                 return self.snapshot()
 
             if self.mode == "route" and self._route is not None:
-                v = self._effective_speed(self.target_speed_ms)
+                base_v = self._ramp_speed(self.target_speed_ms, dt)
+                v = self._effective_speed(base_v)
                 dist_m = v * dt
                 next_dist = self._route_dist + dist_m
                 total_len = float(getattr(self._route, "total_distance_m", self._route.length))
@@ -920,4 +1050,5 @@ class MotionEngine:
                 steps=int(getattr(self._feeder, "steps", 0)) if self._feeder is not None else 0,
                 random_speed=self.random_speed,
                 natural_sway=self.natural_sway,
+                ramped_speed_ms=self._base_speed_ms,
             )

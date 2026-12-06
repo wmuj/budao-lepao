@@ -38,6 +38,7 @@ if _ROOT not in sys.path:
 import campus_run  # noqa: E402
 from campus_state import RunState  # noqa: E402
 from lepao.console_core import (  # noqa: E402
+    DEFAULT_SPEED_PRESETS,
     DIRECTION_BEARINGS,
     MAX_SPEED_MS,
     MIN_SPEED_MS,
@@ -47,9 +48,11 @@ from lepao.console_core import (  # noqa: E402
     MotionEngine,
     RouteDocument,
     TileCache,
+    format_pace_min_str,
     keys_to_bearing,
     pace_min_to_speed,
     parse_lat_lon_pair,
+    parse_pace_input,
     search_place,
     speed_to_pace_str,
     vector_to_bearing_strength,
@@ -78,7 +81,9 @@ ACCENT_AMBER = "#D97706"
 
 FONT_UI = "Microsoft YaHei UI" if sys.platform == "win32" else "TkDefaultFont"
 FONT_MONO = "Consolas" if sys.platform == "win32" else "Courier"
-OCR_MAX_AGE_S = 4.0
+# 实机单帧截屏+OCR 常见 1.5~4s（含轮询间隔）；放宽断流阈值避免误停摇一摇，
+# 人脸弹窗与手动暂停仍保持首帧 0 延迟立即停摇。
+OCR_MAX_AGE_S = 12.0
 
 ROUTE_MODE_CHOICES = [
     ("沿路闭合环形 (polyline · closed)", "polyline", "closed"),
@@ -87,9 +92,16 @@ ROUTE_MODE_CHOICES = [
 ]
 
 MAP_LAYER_CHOICES = [
-    ("高德底图 (GCJ-02)", "amap", "gcj02"),
+    ("高德卫星+路网 (GCJ-02)", "amap_sat", "gcj02"),
+    ("高德街道 (GCJ-02)", "amap", "gcj02"),
     ("OSM底图 (WGS-84)", "osm", "wgs84"),
     ("离线网格 (GCJ-02)", "offline", "gcj02"),
+]
+
+JOY_LAYER_CHOICES = [
+    ("卫星", "amap_sat", "gcj02"),
+    ("街道", "amap", "gcj02"),
+    ("离线", "offline", "gcj02"),
 ]
 
 DIR_LABELS = [
@@ -166,6 +178,7 @@ class LepaoConsoleApp:
         self._ocr_stop = threading.Event()
         self._ocr_thread: threading.Thread | None = None
         self._ocr_state: RunState | None = None
+        self._ocr_display_state: RunState | None = None
         self._ocr_stamp: float = 0.0
         self._ocr_received_at: float = 0.0
         self._ocr_clock_str: str = "未刷新"
@@ -187,23 +200,32 @@ class LepaoConsoleApp:
             tick_interval_s=self.settings.tick_interval_s,
             jitter_ratio=self.settings.jitter_ratio,
             face_action=self.settings.face_action,
+            speed_ramp_rate=self.settings.speed_ramp_rate,
             logger=lambda msg: self._post_log(msg, route=True),
         )
-        self.engine.set_speed(pace_min_to_speed(self.settings.pace))
+        self.engine.set_speed(pace_min_to_speed(self.settings.pace), instant=True)
 
-        # 摇杆与按键交互状态
-        self._joy_center = (135.0, 135.0)
-        self._joy_radius = 96.0
+        # 摇杆与卫星背景地图交互状态
+        self._joy_center = (350.0, 260.0)
+        self._joy_radius = 62.0
         self._joy_dragging = False
         self._joy_vec = (0.0, 0.0)
+        self._joy_map_center = (self.settings.start_lat, self.settings.start_lon)
+        self._joy_map_zoom = 17
+        self._joy_map_layer = "amap_sat"
+        self._joy_map_coord = "gcj02"
+        self._joy_pan_anchor: tuple[float, float, float, float] | None = None
+        self._joy_map_dirty = True
+        self._joy_tile_tk_refs: list[ImageTk.PhotoImage] = []
         self._active_dir_key: str | None = None
         self._pressed_keys: set[str] = set()
         self._dir_buttons: dict[str, tk.Button] = {}
+        self._preset_buttons: list[tk.Button] = []
 
-        # 地图交互状态
+        # 路线页地图交互状态
         self._map_center = (self.settings.start_lat, self.settings.start_lon)
         self._map_zoom = 17
-        self._map_layer = "amap"
+        self._map_layer = "amap_sat"
         self._map_coord = "gcj02"
         self._map_pan_anchor: tuple[float, float, float, float] | None = None
         self._map_drag_pt_idx: int | None = None
@@ -256,12 +278,13 @@ class LepaoConsoleApp:
                 self.engine.set_start(lat0, lon0)
                 self.engine.set_position(lat0, lon0, push_to_client=False, reset_trail=True)
                 self._map_center = (lat0, lon0)
+                self._joy_map_center = (lat0, lon0)
         except Exception:
             pass
 
     def _setup_window(self) -> None:
         self.root.title("步道乐跑控制台 · 摇杆 / 路线 / 护航")
-        self.root.geometry("1120x740")
+        self.root.geometry("1140x780")
         self.root.minsize(960, 640)
         self.root.configure(bg=BG_APP)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -306,7 +329,7 @@ class LepaoConsoleApp:
             font=(FONT_UI, 13, "bold"),
         ).pack(side="left", pady=10)
         tk.Label(
-            left, text="v2.1 Pro", bg=BG_HEADER_SUB, fg="#34D399",
+            left, text="v2.2 Pro", bg=BG_HEADER_SUB, fg="#34D399",
             font=(FONT_UI, 8, "bold"), padx=7, pady=2,
         ).pack(side="left", padx=(10, 0), pady=14)
 
@@ -391,16 +414,16 @@ class LepaoConsoleApp:
             tk.Label(
                 outer, text=title, bg=BG_CARD, fg=TEXT_PRIMARY,
                 font=(FONT_UI, 10, "bold"), anchor="w",
-            ).pack(fill="x", padx=14, pady=(10, 4))
+            ).pack(fill="x", padx=14, pady=(8, 3))
         return outer
 
     # ========== Tab 1: 摇杆 ==========
 
     def _build_joystick_tab(self) -> None:
         # 1) 顶部实时仪表盘卡片
-        dash = self._make_card(self.tab_joy, fill="x", padx=8, pady=(8, 8))
+        dash = self._make_card(self.tab_joy, fill="x", padx=8, pady=(6, 6))
         grid = tk.Frame(dash, bg=BG_CARD)
-        grid.pack(fill="x", padx=16, pady=(12, 8))
+        grid.pack(fill="x", padx=16, pady=(8, 4))
         for col in range(4):
             grid.columnconfigure(col, weight=1)
 
@@ -419,15 +442,15 @@ class LepaoConsoleApp:
             cell = tk.Frame(grid, bg=BG_CARD)
             cell.grid(row=0, column=col, sticky="w", padx=(0, 12))
             tk.Label(cell, text=label, bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_UI, 9)).pack(anchor="w")
-            lbl = tk.Label(cell, textvariable=var, bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT_UI, 20, "bold"))
+            lbl = tk.Label(cell, textvariable=var, bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT_UI, 18, "bold"))
             lbl.pack(anchor="w")
             setattr(self, attr, lbl)
 
         sep = tk.Frame(dash, bg="#EEF2F6", height=1)
-        sep.pack(fill="x", padx=14, pady=(2, 6))
+        sep.pack(fill="x", padx=14, pady=(2, 4))
 
         cp_row = tk.Frame(dash, bg=BG_CARD)
-        cp_row.pack(fill="x", padx=16, pady=(0, 10))
+        cp_row.pack(fill="x", padx=16, pady=(0, 7))
 
         self.var_cp_info = tk.StringVar(value="打卡点：等待连接模拟器或 App 开始跑步")
         self.lbl_cp_info = tk.Label(
@@ -457,36 +480,67 @@ class LepaoConsoleApp:
         body.columnconfigure(1, weight=1)
         body.rowconfigure(0, weight=1)
 
-        # 左侧：360° 虚拟摇杆
-        joy_card = self._make_card(body, title="方向摇杆")
+        # 左侧：卫星图实时轨迹 + 右下角悬浮 360° 摇杆
+        joy_card = self._make_card(body)
         joy_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
 
-        self.var_joy_heading = tk.StringVar(value="待机 · 拖动圆盘或按 WASD")
+        joy_hdr = tk.Frame(joy_card, bg=BG_CARD)
+        joy_hdr.pack(fill="x", padx=12, pady=(8, 4))
         tk.Label(
-            joy_card, textvariable=self.var_joy_heading, bg=BG_CARD, fg=ACCENT_GREEN_DARK,
-            font=(FONT_UI, 9, "bold"),
-        ).pack(pady=(0, 2))
+            joy_hdr, text="卫星图 · 摇杆", bg=BG_CARD, fg=TEXT_PRIMARY,
+            font=(FONT_UI, 10, "bold"), anchor="w",
+        ).pack(side="left")
+
+        self.var_joy_follow = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            joy_hdr, text="跟随", variable=self.var_joy_follow,
+            command=self._on_joy_follow_toggled,
+        ).pack(side="right", padx=(4, 0))
+
+        self.var_joy_layer = tk.StringVar(value=JOY_LAYER_CHOICES[0][0])
+        cmb_jlayer = ttk.Combobox(
+            joy_hdr, textvariable=self.var_joy_layer,
+            values=[c[0] for c in JOY_LAYER_CHOICES], state="readonly", width=5,
+        )
+        cmb_jlayer.pack(side="right", padx=(4, 2))
+        cmb_jlayer.bind("<<ComboboxSelected>>", self._on_joy_layer_changed)
+
+        for txt, cmd in (
+            ("+", lambda: self._adjust_joy_zoom(1)),
+            ("-", lambda: self._adjust_joy_zoom(-1)),
+            ("定位", self.center_joy_on_current),
+            ("清迹", self.clear_trail_marks),
+        ):
+            tk.Button(
+                joy_hdr, text=txt, command=cmd,
+                bg="#F8FAFC", fg=TEXT_PRIMARY, relief="solid", bd=1,
+                padx=5, pady=1, font=(FONT_UI, 8), cursor="hand2",
+            ).pack(side="right", padx=(0, 3))
+
+        self.var_joy_heading = tk.StringVar(value="待机 · 右下角拖动摇杆或按 WASD")
 
         self.joy_canvas = tk.Canvas(
-            joy_card, width=270, height=270, bg=BG_CARD, highlightthickness=0, cursor="hand2",
+            joy_card, width=420, height=280, bg="#1E293B", highlightthickness=0, cursor="hand2",
         )
-        self.joy_canvas.pack(expand=True, pady=4)
+        self.joy_canvas.pack(fill="both", expand=True, padx=6, pady=(0, 2))
+        self.joy_canvas.bind("<Configure>", lambda _e: self._mark_joy_map_dirty())
         self.joy_canvas.bind("<ButtonPress-1>", self._on_joy_press)
         self.joy_canvas.bind("<B1-Motion>", self._on_joy_drag)
         self.joy_canvas.bind("<ButtonRelease-1>", self._on_joy_release)
+        self.joy_canvas.bind("<MouseWheel>", self._on_joy_wheel)
+        self.joy_canvas.bind("<Button-3>", lambda _e: self.center_joy_on_current())
 
         joy_opts = tk.Frame(joy_card, bg=BG_CARD)
-        joy_opts.pack(fill="x", padx=16, pady=(2, 4))
+        joy_opts.pack(fill="x", padx=12, pady=(2, 6))
         self.var_joy_hold = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             joy_opts, text="松手保持方向 (定速巡航)", variable=self.var_joy_hold,
         ).pack(side="left")
-
         tk.Label(
-            joy_card,
-            text="拖动摇杆或用 WASD / 方向键控制，空格键急停（随时接管自动模式）",
+            joy_opts,
+            text="拖空白处看地图 · 滚轮缩放 · 空格急停",
             bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_UI, 8),
-        ).pack(pady=(2, 10))
+        ).pack(side="right")
         self._draw_joystick()
 
         # 右侧：快捷方向 + 速度与操控
@@ -494,9 +548,9 @@ class LepaoConsoleApp:
         right_col.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
 
         # 快捷方向 3×3
-        dir_card = self._make_card(right_col, title="快捷方向（点击即持续行进）", fill="x", pady=(0, 8))
+        dir_card = self._make_card(right_col, title="快捷方向（点击即持续行进）", fill="x", pady=(0, 6))
         dir_grid = tk.Frame(dir_card, bg=BG_CARD)
-        dir_grid.pack(fill="x", padx=14, pady=(4, 12))
+        dir_grid.pack(fill="x", padx=14, pady=(2, 8))
         for c in range(3):
             dir_grid.columnconfigure(c, weight=1)
 
@@ -506,19 +560,19 @@ class LepaoConsoleApp:
                 btn = tk.Button(
                     dir_grid, text=label, command=self.emergency_stop,
                     bg="#FEE2E2", fg=ACCENT_RED_DARK, activebackground="#FECACA",
-                    relief="solid", bd=1, pady=7, font=(FONT_UI, 9, "bold"), cursor="hand2",
+                    relief="solid", bd=1, pady=5, font=(FONT_UI, 9, "bold"), cursor="hand2",
                 )
             else:
                 btn = tk.Button(
                     dir_grid, text=label, command=lambda k=dkey: self._on_quick_dir(k),
                     bg="#F8FAFC", fg=TEXT_PRIMARY, activebackground="#DCFCE7",
-                    relief="solid", bd=1, pady=7, font=(FONT_UI, 9), cursor="hand2",
+                    relief="solid", bd=1, pady=5, font=(FONT_UI, 9), cursor="hand2",
                 )
                 self._dir_buttons[dkey] = btn
-            btn.grid(row=r, column=c, sticky="ew", padx=4, pady=4)
+            btn.grid(row=r, column=c, sticky="ew", padx=3, pady=3)
 
         # 速度与动作控制卡片
-        spd_card = self._make_card(right_col, title="速度与拟人抖动", fill="both", expand=True)
+        spd_card = self._make_card(right_col, title="速度与拟人抖动（平缓变速）", fill="both", expand=True)
 
         spd_top = tk.Frame(spd_card, bg=BG_CARD)
         spd_top.pack(fill="x", padx=14, pady=(2, 2))
@@ -528,36 +582,62 @@ class LepaoConsoleApp:
             spd_top, textvariable=self.var_speed_text, bg=BG_CARD, fg=TEXT_PRIMARY,
             font=(FONT_UI, 11, "bold"),
         ).pack(side="left")
+        self.var_speed_ramp = tk.StringVar(value="")
+        self.lbl_speed_ramp = tk.Label(
+            spd_top, textvariable=self.var_speed_ramp, bg=BG_CARD, fg=ACCENT_BLUE,
+            font=(FONT_UI, 8, "bold"),
+        )
+        self.lbl_speed_ramp.pack(side="right")
 
         slider_row = tk.Frame(spd_card, bg=BG_CARD)
         slider_row.pack(fill="x", padx=14, pady=(4, 4))
+        tk.Button(
+            slider_row, text="−", command=lambda: self._nudge_speed(-0.05),
+            bg="#F1F5F9", fg=TEXT_PRIMARY, activebackground="#E2E8F0",
+            relief="solid", bd=1, width=2, pady=0, font=(FONT_UI, 9, "bold"), cursor="hand2",
+        ).pack(side="left", padx=(0, 4))
         tk.Label(slider_row, text="%.1f" % MIN_SPEED_MS, bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_UI, 8)).pack(side="left")
         self.scale_joy_speed = ttk.Scale(
             slider_row, from_=MIN_SPEED_MS, to=MAX_SPEED_MS,
             variable=self.var_speed_val, command=self._on_speed_changed,
         )
-        self.scale_joy_speed.pack(side="left", fill="x", expand=True, padx=8)
+        self.scale_joy_speed.pack(side="left", fill="x", expand=True, padx=6)
         tk.Label(slider_row, text="%.1f" % MAX_SPEED_MS, bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_UI, 8)).pack(side="left")
+        tk.Button(
+            slider_row, text="+", command=lambda: self._nudge_speed(0.05),
+            bg="#F1F5F9", fg=TEXT_PRIMARY, activebackground="#E2E8F0",
+            relief="solid", bd=1, width=2, pady=0, font=(FONT_UI, 9, "bold"), cursor="hand2",
+        ).pack(side="left", padx=(4, 0))
 
-        # 配速快捷档位
+        # 配速快捷档位（支持高亮、运行中平滑过渡及自定义编辑）
         preset_row = tk.Frame(spd_card, bg=BG_CARD)
         preset_row.pack(fill="x", padx=14, pady=(2, 8))
-        for lbl_txt, spd in (("慢跑 7'30\"", 2.22), ("标准 6'00\"", 2.78), ("快跑 4'30\"", 3.70), ("补速 3'50\"", 4.35)):
-            tk.Button(
-                preset_row, text=lbl_txt, command=lambda v=spd: self._set_speed_value(v),
+        self._preset_buttons = []
+        for idx in range(4):
+            btn = tk.Button(
+                preset_row, text="", command=lambda i=idx: self._on_preset_clicked(i),
                 bg="#F1F5F9", fg=TEXT_SECONDARY, activebackground="#E2E8F0",
-                relief="flat", bd=0, padx=8, pady=3, font=(FONT_UI, 8), cursor="hand2",
-            ).pack(side="left", padx=(0, 6))
+                relief="flat", bd=0, padx=7, pady=3, font=(FONT_UI, 8), cursor="hand2",
+            )
+            btn.bind("<Button-3>", lambda _e: self.open_speed_presets_dialog())
+            btn.pack(side="left", padx=(0, 5))
+            self._preset_buttons.append(btn)
+        tk.Button(
+            preset_row, text="自定义", command=self.open_speed_presets_dialog,
+            bg="#FFFFFF", fg=ACCENT_BLUE, activebackground="#EFF6FF",
+            relief="solid", bd=1, padx=6, pady=2, font=(FONT_UI, 8), cursor="hand2",
+        ).pack(side="right")
+        self._refresh_preset_buttons()
 
         # 拟人随机变速 & 航向微抖
         chk_row = tk.Frame(spd_card, bg=BG_CARD)
-        chk_row.pack(fill="x", padx=14, pady=(2, 10))
+        chk_row.pack(fill="x", padx=14, pady=(0, 6))
         self.var_random_speed = tk.BooleanVar(value=self.engine.random_speed)
         self.var_natural_sway = tk.BooleanVar(value=self.engine.natural_sway)
         ttk.Checkbutton(
             chk_row, text="随机变速（拟人配速波动）",
             variable=self.var_random_speed, command=self._on_motion_flags_changed,
-        ).pack(side="left", padx=(0, 16))
+        ).pack(side="left", padx=(0, 14))
         ttk.Checkbutton(
             chk_row, text="自然航向微抖",
             variable=self.var_natural_sway, command=self._on_motion_flags_changed,
@@ -565,21 +645,21 @@ class LepaoConsoleApp:
 
         # 急停与复位行
         act_row = tk.Frame(spd_card, bg=BG_CARD)
-        act_row.pack(fill="x", padx=14, pady=(4, 12))
+        act_row.pack(fill="x", padx=14, pady=(2, 8))
         tk.Button(
             act_row, text="立即停下 (Space)", command=self.emergency_stop,
             bg=ACCENT_RED, fg="#FFFFFF", activebackground=ACCENT_RED_DARK, activeforeground="#FFFFFF",
-            relief="flat", bd=0, padx=14, pady=7, font=(FONT_UI, 9, "bold"), cursor="hand2",
+            relief="flat", bd=0, padx=14, pady=6, font=(FONT_UI, 9, "bold"), cursor="hand2",
         ).pack(side="left", padx=(0, 8))
         tk.Button(
             act_row, text="复位到起点", command=self.reset_to_start,
             bg="#F1F5F9", fg=TEXT_PRIMARY, activebackground="#E2E8F0",
-            relief="solid", bd=1, padx=12, pady=6, font=(FONT_UI, 9), cursor="hand2",
+            relief="solid", bd=1, padx=12, pady=5, font=(FONT_UI, 9), cursor="hand2",
         ).pack(side="left", padx=(0, 8))
         tk.Button(
             act_row, text="当前点设为起点", command=self.set_current_as_start,
             bg="#F1F5F9", fg=TEXT_PRIMARY, activebackground="#E2E8F0",
-            relief="solid", bd=1, padx=10, pady=6, font=(FONT_UI, 9), cursor="hand2",
+            relief="solid", bd=1, padx=10, pady=5, font=(FONT_UI, 9), cursor="hand2",
         ).pack(side="left")
 
     # ========== Tab 2: 路线 ==========
@@ -972,27 +1052,225 @@ class LepaoConsoleApp:
                 self._joy_vec = (0.0, 0.0)
                 self._draw_joystick()
 
-    # -------------------- 360° 摇杆绘制与交互 --------------------
+    # -------------------- 摇杆页卫星地图 + 右下角 360° 悬浮摇杆 --------------------
+
+    def _mark_joy_map_dirty(self) -> None:
+        self._joy_map_dirty = True
+
+    def _on_joy_layer_changed(self, _event=None) -> None:
+        sel = self.var_joy_layer.get()
+        for label, layer, coord in JOY_LAYER_CHOICES:
+            if label == sel:
+                self._joy_map_layer = layer
+                self._joy_map_coord = coord
+                break
+        self._mark_joy_map_dirty()
+        self._draw_joystick()
+
+    def _on_joy_follow_toggled(self) -> None:
+        if self.var_joy_follow.get():
+            snap = self.engine.snapshot()
+            self._joy_map_center = (snap.lat, snap.lon)
+            self._mark_joy_map_dirty()
+            self._draw_joystick()
+
+    def _adjust_joy_zoom(self, delta: int) -> None:
+        self._joy_map_zoom = max(13, min(19, self._joy_map_zoom + delta))
+        self._mark_joy_map_dirty()
+        self._draw_joystick()
+
+    def center_joy_on_current(self) -> None:
+        snap = self.engine.snapshot()
+        self._joy_map_center = (snap.lat, snap.lon)
+        self.var_joy_follow.set(True)
+        self._mark_joy_map_dirty()
+        self._draw_joystick()
+
+    def clear_trail_marks(self) -> None:
+        self.engine.clear_trail()
+        self._mark_joy_map_dirty()
+        self._mark_map_dirty()
+        self._draw_joystick()
+        self._post_log("已清空地图上标记的历史跑过轨迹。", route=True)
+
+    def _draw_scale_bar(self, canvas: tk.Canvas, w: int, h: int, center_wgs: tuple[float, float],
+                        zoom: int, *, show_zoom: bool = False) -> None:
+        m_per_px = 156543.03392 * math.cos(math.radians(center_wgs[0])) / (2.0 ** zoom)
+        bar_m = 50
+        for cand in (10, 20, 50, 100, 200, 500, 1000):
+            if cand / max(m_per_px, 1e-6) >= 56:
+                bar_m = cand
+                break
+        bar_px = min(w * 0.35, bar_m / max(m_per_px, 1e-6))
+        label = ("%d m · Z%d" % (bar_m, zoom)) if show_zoom else ("%d m" % bar_m)
+        box_w = max(bar_px + 14.0, len(label) * 6.5 + 14.0)
+        canvas.create_rectangle(10, h - 30, 10 + box_w, h - 8, fill="#FFFFFF", outline="#CBD5E1")
+        canvas.create_line(16, h - 13, 16 + bar_px, h - 13, fill=TEXT_PRIMARY, width=2)
+        canvas.create_text(10 + box_w / 2.0, h - 22, text=label, fill=TEXT_PRIMARY, font=(FONT_UI, 7, "bold"))
 
     def _draw_joystick(self) -> None:
         c = self.joy_canvas
+        w = c.winfo_width()
+        h = c.winfo_height()
+        if w < 60 or h < 60:
+            w = max(w, 420)
+            h = max(h, 320)
+
         c.delete("all")
-        cx, cy = self._joy_center
-        r = self._joy_radius
-
-        # 外圈与刻度
-        c.create_oval(cx - r, cy - r, cx + r, cy + r, fill="#F8FAFC", outline="#CBD5E1", width=2)
-        c.create_oval(cx - r * 0.55, cy - r * 0.55, cx + r * 0.55, cy + r * 0.55, outline="#E2E8F0", width=1, dash=(3, 3))
-        c.create_line(cx, cy - r + 8, cx, cy + r - 8, fill="#E2E8F0", width=1)
-        c.create_line(cx - r + 8, cy, cx + r - 8, cy, fill="#E2E8F0", width=1)
-
-        # 方位文字
-        c.create_text(cx, cy - r + 15, text="北", fill=TEXT_SECONDARY, font=(FONT_UI, 9, "bold"))
-        c.create_text(cx, cy + r - 15, text="南", fill=TEXT_SECONDARY, font=(FONT_UI, 9))
-        c.create_text(cx - r + 15, cy, text="西", fill=TEXT_SECONDARY, font=(FONT_UI, 9))
-        c.create_text(cx + r - 15, cy, text="东", fill=TEXT_SECONDARY, font=(FONT_UI, 9))
+        self._joy_tile_tk_refs = []
 
         snap = self.engine.snapshot()
+        if getattr(self, "var_joy_follow", None) is not None and self.var_joy_follow.get() and self._joy_pan_anchor is None:
+            self._joy_map_center = (snap.lat, snap.lon)
+
+        # 1) 绘制卫星/街道底图瓦片或离线网格
+        clat, clon = MapProjection.wgs_to_display(self._joy_map_center[0], self._joy_map_center[1], self._joy_map_coord)
+        cx_px, cy_px = MapProjection.latlon_to_world_px(clat, clon, self._joy_map_zoom)
+        left_px = cx_px - w / 2.0
+        top_px = cy_px - h / 2.0
+
+        tiles_drawn = 0
+        if self._joy_map_layer in TILE_SOURCES:
+            max_tile = (1 << self._joy_map_zoom) - 1
+            tx0 = max(0, int(math.floor(left_px / 256.0)))
+            tx1 = min(max_tile, int(math.floor((left_px + w) / 256.0)))
+            ty0 = max(0, int(math.floor(top_px / 256.0)))
+            ty1 = min(max_tile, int(math.floor((top_px + h) / 256.0)))
+            on_ready = lambda: self._ui_queue.put(("map_dirty", None))
+            for tx in range(tx0, tx1 + 1):
+                for ty in range(ty0, ty1 + 1):
+                    img = self.tile_cache.get_tile(self._joy_map_layer, self._joy_map_zoom, tx, ty, on_ready=on_ready)
+                    if img is not None:
+                        tk_img = ImageTk.PhotoImage(img)
+                        self._joy_tile_tk_refs.append(tk_img)
+                        c.create_image(tx * 256.0 - left_px, ty * 256.0 - top_px, image=tk_img, anchor="nw")
+                        tiles_drawn += 1
+
+        is_dark_bg = (self._joy_map_layer == "amap_sat")
+        if tiles_drawn == 0:
+            bg_col = "#1E293B" if is_dark_bg else "#E9EEF5"
+            grid_col = "#334155" if is_dark_bg else "#D5DEE8"
+            c.create_rectangle(0, 0, w, h, fill=bg_col, outline="")
+            step = 44
+            x = -(left_px % step)
+            while x < w:
+                c.create_line(x, 0, x, h, fill=grid_col, width=1)
+                x += step
+            y = -(top_px % step)
+            while y < h:
+                c.create_line(0, y, w, y, fill=grid_col, width=1)
+                y += step
+            if self._joy_map_layer != "offline":
+                c.create_text(
+                    w - 10, 14, text="卫星图加载中 / 离线网格", anchor="e",
+                    fill="#94A3B8" if is_dark_bg else TEXT_MUTED, font=(FONT_UI, 8),
+                )
+
+        # 2) 规划路线参考（亮青虚线，不遮盖跑过轨迹）
+        if len(self.route_doc.points_wgs) >= 2:
+            path_pts = self.route_doc.preview_path()
+            rcoords = []
+            stride = max(1, len(path_pts) // 360)
+            for lat, lon in path_pts[::stride]:
+                px, py = MapProjection.wgs_to_canvas(
+                    lat, lon, self._joy_map_center, self._joy_map_zoom, w, h, self._joy_map_coord,
+                )
+                rcoords.extend((px, py))
+            if len(rcoords) >= 4:
+                c.create_line(*rcoords, fill="#38BDF8", width=2, dash=(6, 4))
+
+        # 3) 实时标记已跑过的真实路线（双层高对比度荧光翠绿轨迹，卫星图上清晰可见）
+        trail = list(self.engine.trail)
+        if len(trail) >= 2:
+            tcoords = []
+            stride = max(1, len(trail) // 700)
+            pts = trail[::stride]
+            if pts[-1] != trail[-1]:
+                pts.append(trail[-1])
+            for lat, lon in pts:
+                px, py = MapProjection.wgs_to_canvas(
+                    lat, lon, self._joy_map_center, self._joy_map_zoom, w, h, self._joy_map_coord,
+                )
+                tcoords.extend((px, py))
+            if len(tcoords) >= 4:
+                c.create_line(*tcoords, fill="#064E3B", width=6, capstyle="round", joinstyle="round")
+                c.create_line(*tcoords, fill="#22C55E", width=3, capstyle="round", joinstyle="round")
+            sx, sy = tcoords[0], tcoords[1]
+            c.create_oval(sx - 8, sy - 8, sx + 8, sy + 8, fill=ACCENT_RED, outline="#FFFFFF", width=2)
+            c.create_text(sx, sy, text="始", fill="#FFFFFF", font=(FONT_UI, 7, "bold"))
+
+        # 4) 当前位置与航向箭头
+        ux, uy = MapProjection.wgs_to_canvas(
+            snap.lat, snap.lon, self._joy_map_center, self._joy_map_zoom, w, h, self._joy_map_coord,
+        )
+        rad_b = math.radians(snap.bearing)
+        ax = ux + math.sin(rad_b) * 22.0
+        ay = uy - math.cos(rad_b) * 22.0
+        c.create_oval(ux - 13, uy - 13, ux + 13, uy + 13, outline="#22C55E", width=2)
+        c.create_line(ux, uy, ax, ay, fill="#FFFFFF", width=5, arrow="last", arrowshape=(9, 11, 5))
+        c.create_line(ux, uy, ax, ay, fill="#10B981", width=3, arrow="last", arrowshape=(8, 10, 4))
+        c.create_oval(ux - 7, uy - 7, ux + 7, uy + 7, fill="#22C55E", outline="#FFFFFF", width=2)
+
+        # 5) 左上角状态小胶囊 + 左下角比例尺
+        if snap.mode == "hold":
+            reason_cn = {
+                "face": "人脸验证",
+                "paused": "App手动暂停",
+                "checking": "正在校验画面",
+                "connection": "等待连接",
+            }.get(snap.hold_reason or "", "等待有效画面")
+            txt = "已自动暂停（%s）" % reason_cn
+            badge_bg, badge_fg = "#78350F", "#FEF3C7"
+        elif self._is_auto_cp_active():
+            txt = "自动寻点中 · %.0f° (%s)" % (snap.bearing, _bearing_compass(snap.bearing))
+            badge_bg, badge_fg = "#1E3A8A", "#DBEAFE"
+        elif snap.mode == "joystick":
+            txt = "手控 · %.0f° (%s) · %.2f m/s" % (snap.bearing, _bearing_compass(snap.bearing), snap.speed_ms)
+            badge_bg, badge_fg = "#064E3B", "#D1FAE5"
+        elif snap.mode == "route":
+            txt = "路线 · %.0f° (%s) · %.2f m/s" % (snap.bearing, _bearing_compass(snap.bearing), snap.speed_ms)
+            badge_bg, badge_fg = "#064E3B", "#D1FAE5"
+        else:
+            txt = "待机 · 右下角拖摇杆或按 WASD"
+            badge_bg, badge_fg = "#0F172A", "#E2E8F0"
+        self.var_joy_heading.set(txt)
+
+        tag_id = c.create_text(18, 18, text=txt, anchor="nw", fill=badge_fg, font=(FONT_UI, 8, "bold"))
+        tb = c.bbox(tag_id)
+        if tb:
+            bg_id = c.create_rectangle(
+                tb[0] - 8, tb[1] - 4, tb[2] + 8, tb[3] + 4,
+                fill=badge_bg, outline="#475569", width=1,
+            )
+            c.tag_lower(bg_id, tag_id)
+
+        self._draw_scale_bar(c, w, h, self._joy_map_center, self._joy_map_zoom, show_zoom=True)
+
+        # 6) 右下角悬浮 360° 虚拟摇杆（叠加在卫星图右下角，触控直观不挡主视野）
+        r = min(66.0, max(48.0, min(w, h) * 0.21))
+        margin = 16.0
+        cx = w - r - margin
+        cy = h - r - margin
+        self._joy_center = (cx, cy)
+        self._joy_radius = r
+
+        c.create_oval(
+            cx - r, cy - r, cx + r, cy + r,
+            fill="#0F172A", stipple="gray50", outline="#F8FAFC", width=2,
+        )
+        c.create_oval(
+            cx - r * 0.56, cy - r * 0.56, cx + r * 0.56, cy + r * 0.56,
+            outline="#CBD5E1", width=1, dash=(3, 3),
+        )
+        c.create_line(cx, cy - r + 10, cx, cy + r - 10, fill="#94A3B8", width=1)
+        c.create_line(cx - r + 10, cy, cx + r - 10, cy, fill="#94A3B8", width=1)
+
+        # 方向字母（白字高对比，与外圈留出呼吸间距）
+        c.create_text(cx, cy - r + 14, text="北", fill="#FFFFFF", font=(FONT_UI, 8, "bold"))
+        c.create_text(cx, cy + r - 14, text="南", fill="#E2E8F0", font=(FONT_UI, 8))
+        c.create_text(cx - r + 14, cy, text="西", fill="#E2E8F0", font=(FONT_UI, 8))
+        c.create_text(cx + r - 14, cy, text="东", fill="#E2E8F0", font=(FONT_UI, 8))
+
         vx, vy = self._joy_vec
         if snap.mode == "idle" and not self._joy_dragging and not self._pressed_keys:
             vx, vy = 0.0, 0.0
@@ -1000,32 +1278,23 @@ class LepaoConsoleApp:
             rad = math.radians(snap.bearing)
             vx, vy = math.sin(rad) * 0.72, math.cos(rad) * 0.72
 
-        tx = cx + vx * (r - 22)
-        ty = cy - vy * (r - 22)
+        knob_r = 16.0
+        tx = cx + vx * (r - knob_r - 2.0)
+        ty = cy - vy * (r - knob_r - 2.0)
 
         if math.hypot(vx, vy) >= 0.08:
-            line_col = ACCENT_AMBER if snap.mode == "hold" else (ACCENT_BLUE if self._is_auto_cp_active() else ACCENT_GREEN)
+            line_col = ACCENT_AMBER if snap.mode == "hold" else (ACCENT_BLUE if self._is_auto_cp_active() else "#22C55E")
             c.create_line(cx, cy, tx, ty, fill=line_col, width=4, capstyle="round")
 
-        thumb_fill = ACCENT_AMBER if snap.mode == "hold" else (ACCENT_BLUE if self._is_auto_cp_active() else ACCENT_GREEN_DARK)
-        c.create_oval(tx - 20, ty - 20, tx + 20, ty + 20, fill=thumb_fill, outline="#FFFFFF", width=3)
-        c.create_oval(tx - 5, ty - 5, tx + 5, ty + 5, fill="#FFFFFF", outline="")
+        thumb_fill = ACCENT_AMBER if snap.mode == "hold" else (ACCENT_BLUE if self._is_auto_cp_active() else ACCENT_GREEN)
+        c.create_oval(tx - knob_r, ty - knob_r, tx + knob_r, ty + knob_r, fill=thumb_fill, outline="#FFFFFF", width=2)
+        c.create_oval(tx - 4, ty - 4, tx + 4, ty + 4, fill="#FFFFFF", outline="")
 
-        if snap.mode == "hold":
-            txt = "已自动暂停（%s）" % ("人脸验证" if snap.hold_reason == "face" else "App手动暂停")
-        elif self._is_auto_cp_active():
-            txt = "自动寻点中 · %.0f° (%s) · 触碰摇杆即接管" % (snap.bearing, _bearing_compass(snap.bearing))
-        elif snap.mode == "joystick":
-            txt = "手动控制 · %.0f° (%s) · %.2f m/s" % (snap.bearing, _bearing_compass(snap.bearing), snap.speed_ms)
-        elif snap.mode == "route":
-            txt = "路线巡航 · %.0f° (%s) · %.2f m/s" % (snap.bearing, _bearing_compass(snap.bearing), snap.speed_ms)
-        else:
-            txt = "待机 · 拖动圆盘或按 WASD"
-        self.var_joy_heading.set(txt)
+        self._joy_map_dirty = False
 
     def _update_joystick_from_xy(self, x: float, y: float) -> None:
         cx, cy = self._joy_center
-        max_d = self._joy_radius - 22.0
+        max_d = max(12.0, self._joy_radius - 18.0)
         dx = (x - cx) / max_d
         dy_up = (cy - y) / max_d
         mag = math.hypot(dx, dy_up)
@@ -1044,19 +1313,61 @@ class LepaoConsoleApp:
 
     def _on_joy_press(self, event) -> None:
         self.root.focus_set()
-        self._joy_dragging = True
-        self._update_joystick_from_xy(event.x, event.y)
+        cx, cy = self._joy_center
+        if math.hypot(event.x - cx, event.y - cy) <= self._joy_radius + 14.0:
+            self._joy_dragging = True
+            self._joy_pan_anchor = None
+            self._update_joystick_from_xy(event.x, event.y)
+        else:
+            # 点击摇杆圆盘外的卫星图区域：拖动查看周边校园与跑过路线
+            self._joy_dragging = False
+            self.var_joy_follow.set(False)
+            clat, clon = MapProjection.wgs_to_display(self._joy_map_center[0], self._joy_map_center[1], self._joy_map_coord)
+            wx, wy = MapProjection.latlon_to_world_px(clat, clon, self._joy_map_zoom)
+            self._joy_pan_anchor = (float(event.x), float(event.y), wx, wy)
 
     def _on_joy_drag(self, event) -> None:
         if self._joy_dragging:
             self._update_joystick_from_xy(event.x, event.y)
+        elif self._joy_pan_anchor is not None:
+            sx0, sy0, wx0, wy0 = self._joy_pan_anchor
+            dlat, dlon = MapProjection.world_px_to_latlon(wx0 - (event.x - sx0), wy0 - (event.y - sy0), self._joy_map_zoom)
+            self._joy_map_center = MapProjection.display_to_wgs(dlat, dlon, self._joy_map_coord)
+            self._mark_joy_map_dirty()
+            self._draw_joystick()
 
     def _on_joy_release(self, _event) -> None:
-        self._joy_dragging = False
-        if not self.var_joy_hold.get():
-            self._joy_vec = (0.0, 0.0)
-            self.engine.set_joystick(None, 0.0)
-            self._draw_joystick()
+        if self._joy_pan_anchor is not None:
+            self._joy_pan_anchor = None
+        if self._joy_dragging:
+            self._joy_dragging = False
+            if not self.var_joy_hold.get():
+                self._joy_vec = (0.0, 0.0)
+                self.engine.set_joystick(None, 0.0)
+                self._draw_joystick()
+
+    def _on_joy_wheel(self, event) -> None:
+        if not event.delta:
+            return
+        delta = 1 if event.delta > 0 else -1
+        new_zoom = max(13, min(19, self._joy_map_zoom + delta))
+        if new_zoom == self._joy_map_zoom:
+            return
+        w = max(1, self.joy_canvas.winfo_width())
+        h = max(1, self.joy_canvas.winfo_height())
+        anchor_wgs = MapProjection.canvas_to_wgs(
+            event.x, event.y, self._joy_map_center, self._joy_map_zoom, w, h, self._joy_map_coord,
+        )
+        self._joy_map_zoom = new_zoom
+        if not self.var_joy_follow.get():
+            adlat, adlon = MapProjection.wgs_to_display(anchor_wgs[0], anchor_wgs[1], self._joy_map_coord)
+            apx, apy = MapProjection.latlon_to_world_px(adlat, adlon, self._joy_map_zoom)
+            ncx = apx - (event.x - w / 2.0)
+            ncy = apy - (event.y - h / 2.0)
+            ndlat, ndlon = MapProjection.world_px_to_latlon(ncx, ncy, self._joy_map_zoom)
+            self._joy_map_center = MapProjection.display_to_wgs(ndlat, ndlon, self._joy_map_coord)
+        self._mark_joy_map_dirty()
+        self._draw_joystick()
 
     def _on_quick_dir(self, dkey: str) -> None:
         bearing = DIRECTION_BEARINGS[dkey]
@@ -1078,10 +1389,34 @@ class LepaoConsoleApp:
             for btn in self._dir_buttons.values():
                 btn.configure(bg="#F8FAFC", fg=TEXT_PRIMARY)
 
-    # -------------------- 速度与急停 --------------------
+    # -------------------- 速度（平缓渐变 + 可自定义档位）与急停 --------------------
 
     def _format_speed_text(self, v: float) -> str:
         return "%.2f m/s  ·  %s" % (v, speed_to_pace_str(v))
+
+    def _refresh_preset_buttons(self) -> None:
+        presets = self.settings.speed_presets or list(DEFAULT_SPEED_PRESETS)
+        cur_v = self.engine.target_speed_ms
+        for idx, btn in enumerate(self._preset_buttons):
+            if idx >= len(presets):
+                continue
+            label, pace_min = presets[idx]
+            spd = pace_min_to_speed(pace_min)
+            btn.configure(text="%s %s" % (label, format_pace_min_str(pace_min)))
+            if abs(cur_v - spd) <= 0.04:
+                btn.configure(bg="#DBEAFE", fg=ACCENT_BLUE, font=(FONT_UI, 8, "bold"))
+            else:
+                btn.configure(bg="#F1F5F9", fg=TEXT_SECONDARY, font=(FONT_UI, 8))
+
+    def _on_preset_clicked(self, idx: int) -> None:
+        presets = self.settings.speed_presets or list(DEFAULT_SPEED_PRESETS)
+        if 0 <= idx < len(presets):
+            label, pace_min = presets[idx]
+            self._set_speed_value(pace_min_to_speed(pace_min))
+            self._post_log("已切换配速档位「%s %s」（运行中将缓慢平滑过渡）" % (label, format_pace_min_str(pace_min)))
+
+    def _nudge_speed(self, delta_ms: float) -> None:
+        self._set_speed_value(self.engine.target_speed_ms + delta_ms)
 
     def _on_speed_changed(self, value) -> None:
         if self._syncing_speed:
@@ -1092,6 +1427,7 @@ class LepaoConsoleApp:
             return
         self.engine.set_speed(v)
         self.var_speed_text.set(self._format_speed_text(self.engine.target_speed_ms))
+        self._refresh_preset_buttons()
 
     def _set_speed_value(self, v: float) -> None:
         self._syncing_speed = True
@@ -1099,8 +1435,87 @@ class LepaoConsoleApp:
             self.engine.set_speed(v)
             self.var_speed_val.set(round(self.engine.target_speed_ms, 2))
             self.var_speed_text.set(self._format_speed_text(self.engine.target_speed_ms))
+            self._refresh_preset_buttons()
         finally:
             self._syncing_speed = False
+
+    def open_speed_presets_dialog(self) -> None:
+        """动态编辑四个配速预设档位与加减速平缓度，实时生效并保存到 console_settings.json。"""
+        win = tk.Toplevel(self.root)
+        win.title("自定义配速档位与变速平缓度")
+        win.configure(bg=BG_CARD)
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+
+        tk.Label(
+            win, text="自定义 4 个常用配速（支持 6'15\"、6:15 或 6.25 分/公里）：",
+            bg=BG_CARD, fg=TEXT_PRIMARY, font=(FONT_UI, 9, "bold"),
+        ).pack(anchor="w", padx=16, pady=(14, 8))
+
+        grid = tk.Frame(win, bg=BG_CARD)
+        grid.pack(fill="x", padx=16, pady=(0, 8))
+        tk.Label(grid, text="档位名称", bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_UI, 8)).grid(row=0, column=0, sticky="w", padx=(0, 8))
+        tk.Label(grid, text="目标配速 (/km)", bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_UI, 8)).grid(row=0, column=1, sticky="w")
+
+        presets = self.settings.speed_presets or list(DEFAULT_SPEED_PRESETS)
+        rows = []
+        for idx in range(4):
+            lbl_val, pm_val = presets[idx] if idx < len(presets) else DEFAULT_SPEED_PRESETS[idx]
+            vl = tk.StringVar(value=str(lbl_val))
+            vp = tk.StringVar(value=format_pace_min_str(pm_val))
+            ttk.Entry(grid, textvariable=vl, width=10).grid(row=idx + 1, column=0, padx=(0, 8), pady=4)
+            ttk.Entry(grid, textvariable=vp, width=14).grid(row=idx + 1, column=1, pady=4)
+            rows.append((vl, vp))
+
+        ramp_row = tk.Frame(win, bg=BG_CARD)
+        ramp_row.pack(fill="x", padx=16, pady=(4, 10))
+        tk.Label(ramp_row, text="调速平缓加速度 (m/s²，越小越慢)：", bg=BG_CARD, fg=TEXT_SECONDARY, font=(FONT_UI, 8)).pack(side="left")
+        v_ramp = tk.StringVar(value="%.2f" % self.settings.speed_ramp_rate)
+        ttk.Entry(ramp_row, textvariable=v_ramp, width=7).pack(side="left", padx=(4, 0))
+
+        def _apply():
+            new_presets = []
+            try:
+                for idx, (vl, vp) in enumerate(rows):
+                    lbl = vl.get().strip()[:8] or DEFAULT_SPEED_PRESETS[idx][0]
+                    pm = parse_pace_input(vp.get())
+                    new_presets.append((lbl, pm))
+                ramp = float(v_ramp.get().strip())
+                if not math.isfinite(ramp) or not (0.0 <= ramp <= 2.0):
+                    raise ValueError("调速加速度需在 0.0～2.0 之间（0 表示立即生效，建议 0.10～0.25）")
+            except Exception as exc:
+                messagebox.showwarning("输入无效", str(exc), parent=win)
+                return
+            self.settings.speed_presets = new_presets
+            self.settings.speed_ramp_rate = ramp
+            self.engine.speed_ramp_rate = ramp
+            self.settings.save(self.config_path, self.extra_config_path)
+            self._refresh_preset_buttons()
+            self._post_log("✔ 已更新配速档位与变速平缓度 (%.2f m/s²)。" % ramp)
+            win.destroy()
+
+        def _reset_default():
+            for idx, (vl, vp) in enumerate(rows):
+                vl.set(DEFAULT_SPEED_PRESETS[idx][0])
+                vp.set(format_pace_min_str(DEFAULT_SPEED_PRESETS[idx][1]))
+            v_ramp.set("0.16")
+
+        btns = tk.Frame(win, bg=BG_CARD)
+        btns.pack(fill="x", padx=16, pady=(2, 14))
+        tk.Button(
+            btns, text="恢复默认", command=_reset_default,
+            bg="#F1F5F9", fg=TEXT_SECONDARY, relief="solid", bd=1, padx=8, pady=4, cursor="hand2",
+        ).pack(side="left")
+        tk.Button(
+            btns, text="取消", command=win.destroy,
+            bg="#F1F5F9", fg=TEXT_PRIMARY, relief="solid", bd=1, padx=10, pady=4, cursor="hand2",
+        ).pack(side="right")
+        tk.Button(
+            btns, text="保存生效", command=_apply,
+            bg=ACCENT_GREEN, fg="#FFFFFF", relief="flat", bd=0, padx=12, pady=5,
+            font=(FONT_UI, 9, "bold"), cursor="hand2",
+        ).pack(side="right", padx=(0, 6))
 
     def _on_motion_flags_changed(self) -> None:
         self.engine.random_speed = bool(self.var_random_speed.get())
@@ -1120,7 +1535,9 @@ class LepaoConsoleApp:
         self._joy_vec = (0.0, 0.0)
         self.engine.reset_to_start()
         self._map_center = (self.engine.lat, self.engine.lon)
+        self._joy_map_center = (self.engine.lat, self.engine.lon)
         self._mark_map_dirty()
+        self._mark_joy_map_dirty()
         self._draw_joystick()
 
     def set_current_as_start(self) -> None:
@@ -1315,16 +1732,20 @@ class LepaoConsoleApp:
                     fill=TEXT_MUTED, font=(FONT_UI, 8),
                 )
 
-        # 2) 已走过的真实轨迹（翠绿实线）
+        # 2) 已走过的真实轨迹（双层高对比度荧光翠绿实线，卫星图上清晰可见）
         trail = list(self.engine.trail)
         if len(trail) >= 2:
             coords = []
             stride = max(1, len(trail) // 600)
-            for lat, lon in trail[::stride]:
+            pts = trail[::stride]
+            if pts[-1] != trail[-1]:
+                pts.append(trail[-1])
+            for lat, lon in pts:
                 px, py = MapProjection.wgs_to_canvas(lat, lon, self._map_center, self._map_zoom, w, h, self._map_coord)
                 coords.extend((px, py))
             if len(coords) >= 4:
-                c.create_line(*coords, fill="#10B981", width=3, smooth=True)
+                c.create_line(*coords, fill="#064E3B", width=6, capstyle="round", joinstyle="round")
+                c.create_line(*coords, fill="#22C55E", width=3, capstyle="round", joinstyle="round")
 
         # 3) 规划路线曲线预览（使用缓存路径，避免每帧重复构图）
         if len(self.route_doc.points_wgs) >= 2:
@@ -1441,8 +1862,10 @@ class LepaoConsoleApp:
         self.engine.set_start(lat0, lon0)
         self.engine.set_position(lat0, lon0, push_to_client=True, reset_trail=True)
         self._map_center = (lat0, lon0)
+        self._joy_map_center = (lat0, lon0)
         self._post_log("已移动定位至路线起点：(%.6f, %.6f)" % (lat0, lon0), route=True)
         self._mark_map_dirty()
+        self._mark_joy_map_dirty()
 
     def save_route_dialog(self) -> None:
         if len(self.route_doc.points_wgs) < 2:
@@ -1780,7 +2203,9 @@ class LepaoConsoleApp:
         if fix is not None:
             self.engine.set_position(fix[0], fix[1], push_to_client=False, reset_trail=False)
             self._map_center = (fix[0], fix[1])
+            self._joy_map_center = (fix[0], fix[1])
             self._mark_map_dirty()
+            self._mark_joy_map_dirty()
         self._set_conn_badge("● ADB/MuMu 已连接 (#%d)" % self.settings.vm_index, "#34D399")
         self._post_log("✔ 已连接 MuMu #%d (%s)%s" % (
             self.settings.vm_index, serial,
@@ -1813,9 +2238,11 @@ class LepaoConsoleApp:
         # 不阻塞 Tk，也不让重连后的新事件复活旧线程。
         self._ocr_thread = None
 
-    def _invalidate_ocr(self, message: str) -> None:
+    def _invalidate_ocr(self, message: str, *, clear_display: bool = True) -> None:
         with self._ocr_lock:
             self._ocr_state = None
+            if clear_display:
+                self._ocr_display_state = None
             self._ocr_stamp = 0.0
             self._ocr_received_at = 0.0
             self._ocr_last_cp_name = ""
@@ -1828,6 +2255,7 @@ class LepaoConsoleApp:
         stalled_elapsed = None
         stalled_since = 0.0
         missing_since = None
+        missing_streak = 0
         while not stop_event.is_set():
             with self._conn_lock:
                 reader = self.reader
@@ -1857,6 +2285,8 @@ class LepaoConsoleApp:
                 return
 
             hold: str | None = None
+            in_map_run = False
+            left_map_run = False
             if getattr(reader, "face_verify", False):
                 hold = "face"
                 st = None
@@ -1875,11 +2305,13 @@ class LepaoConsoleApp:
                 if campus_run.is_possible_face_activity(top):
                     hold = "face"
                 elif top and campus_run.is_app_activity(top, "MapRunActivity"):
+                    in_map_run = True
                     last_img = getattr(reader, "last_img", None)
                     if last_img is not None and reader.detect_face_verify(last_img):
                         hold = "face"
                 elif top:
                     hold = "screen"
+                    left_map_run = True
                     if campus_run.is_app_activity(top, "MainActivity"):
                         reader.reset_session()
                         stalled_elapsed = None
@@ -1900,13 +2332,28 @@ class LepaoConsoleApp:
             if stop_event.is_set():
                 return
             if st is None:
+                missing_streak += 1
                 if missing_since is None:
                     missing_since = now
-                if hold is None and now - missing_since >= 3.0:
-                    hold = self.engine.snapshot().hold_reason or "screen"
-                self._invalidate_ocr("未识别到跑步数据，等待恢复")
+                if hold == "face":
+                    self._invalidate_ocr("检测到人脸验证，等待通过", clear_display=False)
+                elif left_map_run:
+                    self._invalidate_ocr("未在跑步页面，等待恢复", clear_display=True)
+                elif in_map_run and (now - missing_since < OCR_MAX_AGE_S and missing_streak < 3):
+                    # 跑步页内偶发单帧 OCR 漏识：不中断 MuMu 摇一摇，也不清空顶部均速（防抽搐）
+                    with self._ocr_lock:
+                        self._ocr_clock_str = "读屏缓冲中…"
+                else:
+                    if hold is None and (now - missing_since >= OCR_MAX_AGE_S or missing_streak >= 3):
+                        hold = self.engine.snapshot().hold_reason or "screen"
+                    if hold is not None:
+                        self._invalidate_ocr("未识别到跑步数据，等待恢复", clear_display=True)
+                    else:
+                        with self._ocr_lock:
+                            self._ocr_clock_str = "读屏缓冲中…"
             else:
                 missing_since = None
+                missing_streak = 0
 
             if hold is not None or st is not None:
                 self.engine.set_hold_reason(hold)
@@ -1923,6 +2370,7 @@ class LepaoConsoleApp:
                             self._ocr_cp_trend = ("↓ 靠近 (%+.1fm)" % diff) if diff < 0 else ("↑ 远离 (%+.1fm)" % diff)
                             self._ocr_prev_cp_dist = st.cp_dist_m
                     self._ocr_state = st
+                    self._ocr_display_state = st
                     self._ocr_stamp = capture_started
                     self._ocr_received_at = time.monotonic()
                     self._ocr_clock_str = datetime.now().strftime("%H:%M:%S 在线刷新")
@@ -2191,6 +2639,7 @@ class LepaoConsoleApp:
                     self._append_text(self.txt_route_log, line)
             elif kind == "map_dirty":
                 self._mark_map_dirty()
+                self._mark_joy_map_dirty()
             elif kind == "connected":
                 generation, *connection = payload
                 if generation == self._connection_generation and not self._closing:
@@ -2268,16 +2717,17 @@ class LepaoConsoleApp:
             self.var_guard.set("护航: 正常")
             self.lbl_guard.configure(bg=BG_HEADER_SUB, fg="#34D399")
 
-        # 摇杆页仪表盘（优先真实 OCR，离线/未开跑回退显示本地引擎数据）
+        # 摇杆页仪表盘（在线模式严格显示 App OCR 真实均速，绝不回退成下方目标配速导致抽搐）
         with self._ocr_lock:
             st = self._ocr_state
+            disp_st = st if st is not None else getattr(self, "_ocr_display_state", None)
             ocr_ts = self._ocr_clock_str
             trend = self._ocr_cp_trend
 
-        if st is not None:
-            self.var_dash_dist.set("%.2f km" % (st.distance_m / 1000.0))
-            self.var_dash_time.set(_format_duration(st.elapsed_s))
-            avg = st.avg_pace_s
+        if disp_st is not None:
+            self.var_dash_dist.set("%.2f km" % (disp_st.distance_m / 1000.0))
+            self.var_dash_time.set(_format_duration(disp_st.elapsed_s))
+            avg = disp_st.avg_pace_s
             if avg is not None and math.isfinite(avg):
                 mins = int(avg // 60)
                 secs = int(avg % 60)
@@ -2291,25 +2741,39 @@ class LepaoConsoleApp:
             else:
                 self.var_dash_pace.set("--")
                 self.lbl_dash_pace.configure(fg=TEXT_PRIMARY)
-            self.var_dash_cp.set("%d / %d" % (st.punched, self.settings.cps))
-            if st.cp_dist_m is not None:
-                self.var_cp_info.set("打卡点：%s  ·  距你 %.1f 米" % (st.cp_name or "当前目标", st.cp_dist_m))
+            self.var_dash_cp.set("%d / %d" % (disp_st.punched, self.settings.cps))
+            if disp_st.cp_dist_m is not None:
+                self.var_cp_info.set("打卡点：%s  ·  距你 %.1f 米" % (disp_st.cp_name or "当前目标", disp_st.cp_dist_m))
                 self.var_cp_trend.set(trend)
                 self.lbl_cp_trend.configure(fg=ACCENT_GREEN_DARK if "靠近" in trend else ACCENT_AMBER)
-            elif st.pending_m is not None:
-                self.var_cp_info.set("打卡点：待分配（再跑 %.0f 米后分配）" % st.pending_m)
+            elif disp_st.pending_m is not None:
+                self.var_cp_info.set("打卡点：待分配（再跑 %.0f 米后分配）" % disp_st.pending_m)
                 self.var_cp_trend.set("")
             else:
-                self.var_cp_info.set("打卡点：%s" % (st.point_text or "已完成 / 等待中"))
+                self.var_cp_info.set("打卡点：%s" % (disp_st.point_text or "已完成 / 等待中"))
                 self.var_cp_trend.set("")
-        else:
+        elif self.offline:
             self.var_dash_dist.set("%.2f km" % (snap.moved_m / 1000.0))
             self.var_dash_time.set("--:--")
             self.var_dash_pace.set(speed_to_pace_str(snap.speed_ms).replace("/km", "") if snap.speed_ms > 0.1 else "--")
             self.lbl_dash_pace.configure(fg=TEXT_PRIMARY)
             self.var_dash_cp.set("0 / %d" % self.settings.cps)
-            self.var_cp_info.set("打卡点：未读取到当前跑步数据")
+            self.var_cp_info.set("打卡点：离线演示模式")
             self.var_cp_trend.set("")
+        else:
+            self.var_dash_dist.set("0.00 km")
+            self.var_dash_time.set("--:--")
+            self.var_dash_pace.set("--")
+            self.lbl_dash_pace.configure(fg=TEXT_PRIMARY)
+            self.var_dash_cp.set("0 / %d" % self.settings.cps)
+            self.var_cp_info.set("打卡点：等待读取 App 跑步画面")
+            self.var_cp_trend.set("")
+
+        # 运行中缓慢加减速过渡提示（直观显示当前平滑速度正在接近目标配速）
+        if snap.mode in ("joystick", "route") and abs(snap.ramped_speed_ms - snap.target_speed_ms) >= 0.03:
+            self.var_speed_ramp.set("缓调中 · 当前 %s" % speed_to_pace_str(snap.ramped_speed_ms))
+        else:
+            self.var_speed_ramp.set("")
 
         # 状态栏
         mode_cn = {
@@ -2324,12 +2788,12 @@ class LepaoConsoleApp:
         )
         self.var_status_right.set(ocr_ts if not self.offline else "离线演示模式")
 
-        # 局部按需刷新画布（低 CPU 占用；任何模式/护航态切换都保证重绘）
-        joy_state = (snap.mode, snap.hold_reason, self._is_auto_cp_active())
-        if snap.mode != "idle" or self._joy_dragging or joy_state != self._last_joy_state:
+        # 局部按需刷新画布（低 CPU 占用；位置/轨迹/瓦片/护航态变化均实时重绘）
+        cur_pos = (round(snap.lat, 6), round(snap.lon, 6), round(snap.bearing, 1))
+        joy_state = (snap.mode, snap.hold_reason, self._is_auto_cp_active(), len(self.engine.trail), cur_pos)
+        if self._joy_map_dirty or snap.mode != "idle" or self._joy_dragging or joy_state != self._last_joy_state:
             self._draw_joystick()
             self._last_joy_state = joy_state
-        cur_pos = (round(snap.lat, 6), round(snap.lon, 6), round(snap.bearing, 1))
         if self._map_dirty or cur_pos != self._last_drawn_pos:
             self._redraw_map()
 
