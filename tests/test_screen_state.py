@@ -294,6 +294,23 @@ class ScreenStateTests(unittest.TestCase):
                 self.assertIn("宿舍楼", name)
                 self.assertEqual((distance, pending, punched), (136.2, None, 0))
 
+    def test_quick_new_run_session_auto_recovers_after_three_monotonic_frames(self):
+        # 上一趟跑到 1.65km / 11:58，快速开新一趟 0.05km / 00:25 -> 00:28 -> 00:31 时应自动切换新会话
+        with patch.object(self.reader, "_ocr_boxes", return_value=dashboard("1.65", "00:11:58", 3)):
+            self.assertEqual(self.reader.stats(self.img), (1650.0, 718))
+            self.assertTrue(self.reader.stats_valid)
+        # 单帧低值误读仍被拦截
+        with patch.object(self.reader, "_ocr_boxes", return_value=dashboard("0.05", "00:00:25", 0)):
+            self.assertEqual(self.reader.stats(self.img), (1650.0, 718))
+            self.assertFalse(self.reader.stats_valid)
+        with patch.object(self.reader, "_ocr_boxes", return_value=dashboard("0.06", "00:00:28", 0)):
+            self.assertEqual(self.reader.stats(self.img), (1650.0, 718))
+            self.assertFalse(self.reader.stats_valid)
+        # 连续第 3 帧计时单调推进，自动确认为新一趟并恢复有效读屏
+        with patch.object(self.reader, "_ocr_boxes", return_value=dashboard("0.07", "00:00:31", 0)):
+            self.assertEqual(self.reader.stats(self.img), (70.0, 31))
+            self.assertTrue(self.reader.stats_valid)
+
 
 if __name__ == "__main__":
     unittest.main()

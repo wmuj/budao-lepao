@@ -1279,8 +1279,10 @@ class CampusRunner:
             self.log("里程与打卡点已满足规则，请回到 App 长按结束记录（本脚本不代按）。")
 
 
-def _acquire_run_lock():
-    lock_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "campus_run.lock")
+def _acquire_run_lock(vm_index=None, lock_dir=None):
+    base_dir = lock_dir or os.path.dirname(os.path.abspath(__file__))
+    lock_name = "campus_run.lock" if vm_index is None else ("campus_run_vm%d.lock" % int(vm_index))
+    lock_path = os.path.join(base_dir, lock_name)
     fh = open(lock_path, "a+", encoding="utf-8")
     try:
         if sys.platform == "win32":
@@ -1292,10 +1294,16 @@ def _acquire_run_lock():
         fh.write("%d\n" % os.getpid())
         fh.flush()
     except OSError:
-        fh.seek(0)
-        holder = fh.read().strip()
-        fh.close()
-        raise RuntimeError("已有另一份 campus_run.py 正在运行 (PID=%s)，已阻止重复启动" % (holder or "unknown"))
+        holder = ""
+        try:
+            fh.seek(0)
+            holder = fh.read().strip()
+        except OSError:
+            pass
+        finally:
+            fh.close()
+        target = ("实例 #%d 的 " % int(vm_index)) if vm_index is not None else ""
+        raise RuntimeError("已有另一份%scampus_run.py 正在运行 (PID=%s)，已阻止重复启动" % (target, holder or "unknown"))
     return fh
 
 
@@ -1322,6 +1330,27 @@ def _android_major_version(ver_str: str) -> int | None:
 def _version_tuple(ver_str: str) -> tuple[int, ...] | None:
     nums = re.findall(r"\d+", str(ver_str or ""))
     return tuple(int(n) for n in nums[:3]) if nums else None
+
+
+def _parse_accel_magnitudes(sensors_dump: str) -> list[float]:
+    """从 dumpsys sensorservice 中提取 3-axis Accelerometer 最近事件的合加速度幅值列表 (m/s^2)。"""
+    if not sensors_dump:
+        return []
+    m = re.search(r"accelerometer[^\n]*last\s+\d+\s+events[^\n]*\n", sensors_dump, re.I)
+    if not m:
+        return []
+    mags: list[float] = []
+    for line in sensors_dump[m.end():].splitlines():
+        if not line.strip():
+            break
+        ev = re.search(r"\)\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)", line)
+        if not ev:
+            if mags or not line.startswith(("\t", " ")):
+                break
+            continue
+        x, y, z = float(ev.group(1)), float(ev.group(2)), float(ev.group(3))
+        mags.append(math.sqrt(x * x + y * y + z * z))
+    return mags
 
 
 def run_preflight_check(client, vm_index: int = 0, log=lambda s: print(s, flush=True)) -> dict:
@@ -1384,6 +1413,25 @@ def run_preflight_check(client, vm_index: int = 0, log=lambda s: print(s, flush=
     app_ver = ver_m.group(1) if ver_m else None
     app_code = int(code_m.group(1)) if code_m else None
     has_accel = "accelerometer" in sensors_dump.lower()
+    shake_accel_ok: bool | None = None
+    accel_peak: float | None = None
+    accel_spread: float | None = None
+    shake_err: str | None = None
+    if has_accel and callable(getattr(client, "shake", None)):
+        before_mags = _parse_accel_magnitudes(sensors_dump)
+        try:
+            client.shake()
+        except Exception as exc:
+            shake_err = str(exc)
+            shake_accel_ok = False
+        if shake_err is None and before_mags:
+            time.sleep(0.45)
+            after_dump = _safe_shell("dumpsys", "sensorservice")
+            after_mags = _parse_accel_magnitudes(after_dump)
+            if len(after_mags) >= 5:
+                accel_peak = max(after_mags)
+                accel_spread = accel_peak - min(after_mags)
+                shake_accel_ok = (accel_spread >= 1.5) or (accel_peak >= 13.0)
 
     try:
         loc_on = client.location_enabled()
@@ -1406,6 +1454,9 @@ def run_preflight_check(client, vm_index: int = 0, log=lambda s: print(s, flush=
             bool(mock_ops) and "no operations" not in mock_ops.lower() and "error" not in mock_ops.lower()
         ),
         "has_accelerometer": has_accel,
+        "shake_accel_ok": shake_accel_ok,
+        "accel_peak_ms2": round(accel_peak, 2) if accel_peak is not None else None,
+        "accel_spread_ms2": round(accel_spread, 2) if accel_spread is not None else None,
         "location_enabled": loc_on,
     })
 
@@ -1453,6 +1504,15 @@ def run_preflight_check(client, vm_index: int = 0, log=lambda s: print(s, flush=
             "未检测到加速度计传感器（TYPE_ACCELEROMETER）：步数为 0 / MAD 静止会触发「跑步行为异常」，"
             "请确认模拟器传感器正常并保持 StepFeeder 摇一摇步频注入开启。"
         )
+    elif shake_err is not None:
+        errors.append(
+            f"摇一摇指令下发失败（{shake_err}）：无法注入加速度计步频脉冲，请检查 MuMu 网关或重启实例 #{vm_index}。"
+        )
+    elif shake_accel_ok is False:
+        errors.append(
+            f"摇一摇未触发加速度计脉冲（峰值 {accel_peak:.2f} m/s²，波动 {accel_spread:.2f} m/s²，传感器持续静止）："
+            f"继续跑步极易被判定「跑步行为异常」，请在 MuMu 多开器重启实例 #{vm_index} 后再自检。"
+        )
 
     if loc_on is False:
         warnings.append("模拟器定位总开关未开启（脚本运行前将自动尝试开启）。")
@@ -1464,10 +1524,18 @@ def run_preflight_check(client, vm_index: int = 0, log=lambda s: print(s, flush=
     )
     if info.get("screen_size"):
         log("[自检] 屏幕：%d×%d | %s" % (*info["screen_size"], "竖屏" if info["portrait"] else "横屏/方屏"))
+    if not has_accel:
+        accel_label = "异常"
+    elif shake_accel_ok is True and accel_peak is not None:
+        accel_label = f"正常(摇一摇峰值 {accel_peak:.1f} m/s²)"
+    elif shake_accel_ok is False:
+        accel_label = "静止无脉冲(异常)"
+    else:
+        accel_label = "正常(待跑步页采样)"
     log(
         f"[自检] 机型: {brand or '?'} {model or '?'} | ROOT: {'是' if info['root_detected'] else '否'} | "
         f"Mock定位: {'是' if info['mock_location_active'] else '否'} | "
-        f"加速度计: {'正常' if has_accel else '异常'} | GPS开关: {'开' if loc_on else '关'}"
+        f"加速度计: {accel_label} | GPS开关: {'开' if loc_on else '关'}"
     )
     for err in errors:
         log(f"[错误] {err}")
@@ -1642,10 +1710,9 @@ def main():
         loop=args.track_loop,
         fixed_start=args.fixed_start,
     ) if args.track_file else None
-    _lock_fh = None if args.check else _acquire_run_lock()
-
     vm_index = args.vm_index if args.vm_index is not None else int(os.environ.get("MUMU_VM_INDEX", "0"))
     os.environ["MUMU_VM_INDEX"] = str(vm_index)
+    _lock_fh = None if args.check else _acquire_run_lock(vm_index)
 
     disc = discover_mumu()
     manager = disc.get("manager") or (MANAGER if os.path.exists(MANAGER) else None)

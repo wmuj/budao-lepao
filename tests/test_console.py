@@ -140,6 +140,7 @@ class ConsoleSettingsAndRouteTests(unittest.TestCase):
                 tick_interval_s=0.3,
                 jitter_ratio=0.15,
                 speed_ramp_rate=0.12,
+                route_sway_m=2.0,
                 speed_presets=[("热身", 7.25), ("巡航", 6.1), ("提速", 4.8), ("冲刺", 4.0)],
             )
             s.save(cfg_path, extra_path)
@@ -157,6 +158,7 @@ class ConsoleSettingsAndRouteTests(unittest.TestCase):
             self.assertAlmostEqual(reloaded.tick_interval_s, 0.3)
             self.assertAlmostEqual(reloaded.jitter_ratio, 0.15)
             self.assertAlmostEqual(reloaded.speed_ramp_rate, 0.12)
+            self.assertAlmostEqual(reloaded.route_sway_m, 2.0)
             self.assertEqual(reloaded.speed_presets[0][0], "热身")
             self.assertAlmostEqual(reloaded.speed_presets[0][1], 7.25, places=3)
 
@@ -432,6 +434,69 @@ class MotionEngineTests(unittest.TestCase):
         snap3 = eng.step()
         self.assertAlmostEqual(snap3.speed_ms, 3.50, places=3)
 
+    def test_route_lateral_sway_bounds_smoothness_and_multi_lap_variation(self):
+        clock = FakeClock()
+        client = FakeClient()
+        feeder = FakeFeeder()
+        p0 = (31.6390, 118.8967)
+        p1 = offset_meters(*p0, 120.0, 0.0)
+        p2 = offset_meters(*p0, 120.0, 80.0)
+        p3 = offset_meters(*p0, 0.0, 80.0)
+        route = RouteDocument([p0, p1, p2, p3], mode="polyline", loop="closed").build_route()
+        eng = MotionEngine(
+            client=client, start_lat=p0[0], start_lon=p0[1],
+            feeder=feeder, clock=clock, rng=random.Random(2026),
+            route_sway_m=2.0,
+        )
+        eng.random_speed = False
+        eng.natural_sway = True
+        eng.set_speed(2.8)
+        eng.start_route(route, target_km=3.2, snap_to_start=True)  # 约 8 圈
+
+        max_dev = 0.0
+        max_step_m = 0.0
+        prev_pos = (eng.lat, eng.lon)
+        lap_samples: list[tuple[float, float]] = []
+        last_lap = -1
+        for _ in range(4600):
+            clock.advance(0.25)
+            snap = eng.step()
+            if snap.mode == "idle":
+                break
+            base_lat, base_lon = route.position_at(snap.route_progress_m)
+            dev = haversine(base_lat, base_lon, snap.lat, snap.lon)
+            max_dev = max(max_dev, dev)
+            max_step_m = max(max_step_m, haversine(prev_pos[0], prev_pos[1], snap.lat, snap.lon))
+            prev_pos = (snap.lat, snap.lon)
+            lap_idx = int(snap.moved_m // route.length)
+            if lap_idx != last_lap and abs(snap.route_progress_m - 60.0) < 1.5:
+                lap_samples.append((snap.lat, snap.lon))
+                last_lap = lap_idx
+
+        self.assertGreater(max_dev, 0.8)
+        self.assertLessEqual(max_dev, 2.05)
+        self.assertLess(max_step_m, 1.2)
+        self.assertGreaterEqual(len(lap_samples), 6)
+        # 多圈经过同一路线点时轨迹应自然错开，不应完全重合
+        spread = max(haversine(*a, *b) for i, a in enumerate(lap_samples) for b in lap_samples[i + 1:])
+        self.assertGreater(spread, 0.8)
+
+        # 关闭 natural_sway 时严格贴线，无横向偏移
+        eng2 = MotionEngine(
+            client=FakeClient(), start_lat=p0[0], start_lon=p0[1],
+            feeder=FakeFeeder(), clock=FakeClock(), rng=random.Random(2026),
+            route_sway_m=2.0,
+        )
+        eng2.random_speed = False
+        eng2.natural_sway = False
+        eng2.set_speed(2.8)
+        eng2.start_route(route, target_km=0.2, snap_to_start=True)
+        for _ in range(50):
+            eng2._clock.advance(0.25)
+            s = eng2.step()
+            blat, blon = route.position_at(s.route_progress_m)
+            self.assertLess(haversine(blat, blon, s.lat, s.lon), 0.01)
+
 
 class ConsoleGuiSmokeTests(unittest.TestCase):
     def test_console_gui_initializes_and_handles_basic_interactions(self):
@@ -478,6 +543,33 @@ class ConsoleGuiSmokeTests(unittest.TestCase):
                     self.assertEqual(str(btn.cget("takefocus")), "0")
                 for btn in app._preset_buttons:
                     self.assertEqual(str(btn.cget("takefocus")), "0")
+                self.assertEqual(str(app.btn_refresh_vms.cget("takefocus")), "0")
+                self.assertEqual(str(app.btn_spawn_window.cget("takefocus")), "0")
+
+                # 验证顶栏多虚拟机切换下拉框同步配置、标题与双开启动
+                app._apply_vm_list([
+                    {"index": 0, "name": "MuMu安卓设备", "running": True},
+                    {"index": 1, "name": "MuMu安卓设备-1", "running": False},
+                ])
+                self.assertEqual(len(app.cmb_vm["values"]), 2)
+                app.switch_vm(1)
+                self.assertEqual(app.settings.vm_index, 1)
+                self.assertEqual(app.cfg_vars["vm_index"].get(), "1")
+                self.assertIn("#1", app.var_vm_pick.get())
+                self.assertIn("[#1", root.title())
+                parsed_vm = campus_run.parse_args(["--config", str(cfg_path)])
+                self.assertEqual(parsed_vm.vm_index, 1)
+
+                from unittest import mock as _mock
+                with _mock.patch.object(console_mod.subprocess, "Popen") as popen_mock:
+                    sibling_cfg = app.open_sibling_console()
+                self.assertIsNotNone(sibling_cfg)
+                self.assertTrue(sibling_cfg.exists())
+                self.assertEqual(sibling_cfg.name, "config_vm0.json")
+                popen_mock.assert_called_once()
+                spawned_cmd = popen_mock.call_args.args[0]
+                self.assertIn("--vm-index", spawned_cmd)
+                self.assertIn("0", spawned_cmd)
 
                 # 验证右下角摇杆命中与卫星图空白处拖拽互不干扰
                 cx, cy = app._joy_center

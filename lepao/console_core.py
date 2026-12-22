@@ -50,6 +50,8 @@ MIN_SPEED_MS = 1.0
 MAX_SPEED_MS = 5.5
 FACE_SLOW_SPEED_MS = 0.65
 DEFAULT_SPEED_RAMP_RATE = 0.16  # 运行中平滑变速最大加速度 (m/s^2)，约 3.5s 从 7'30" 过渡到 6'00"
+DEFAULT_ROUTE_SWAY_M = 2.0      # 沿路线巡航默认左右随机晃动最大半径 (米)
+MAX_ROUTE_SWAY_M = 8.0
 
 DEFAULT_SPEED_PRESETS: tuple[tuple[str, float], ...] = (
     ("慢跑", 7.5),
@@ -216,6 +218,7 @@ class ConsoleSettings:
     tick_interval_s: float = 0.25
     jitter_ratio: float = 0.12
     speed_ramp_rate: float = DEFAULT_SPEED_RAMP_RATE
+    route_sway_m: float = DEFAULT_ROUTE_SWAY_M
     speed_presets: list[tuple[str, float]] | None = None
 
     def __post_init__(self):
@@ -276,6 +279,8 @@ class ConsoleSettings:
                             cfg.jitter_ratio = max(0.0, min(0.35, float(extra["jitter_ratio"])))
                         if extra.get("speed_ramp_rate") is not None:
                             cfg.speed_ramp_rate = max(0.0, min(2.0, float(extra["speed_ramp_rate"])))
+                        if extra.get("route_sway_m") is not None:
+                            cfg.route_sway_m = max(0.0, min(MAX_ROUTE_SWAY_M, float(extra["route_sway_m"])))
                         raw_presets = extra.get("speed_presets")
                         if isinstance(raw_presets, list) and len(raw_presets) == 4:
                             parsed_presets = []
@@ -340,6 +345,7 @@ class ConsoleSettings:
                     "tick_interval_s": round(max(0.10, min(1.0, float(self.tick_interval_s))), 3),
                     "jitter_ratio": round(max(0.0, min(0.35, float(self.jitter_ratio))), 3),
                     "speed_ramp_rate": round(max(0.0, min(2.0, float(self.speed_ramp_rate))), 3),
+                    "route_sway_m": round(max(0.0, min(MAX_ROUTE_SWAY_M, float(self.route_sway_m))), 2),
                     "speed_presets": [
                         {"label": str(lbl), "pace_min": round(float(pm), 4)}
                         for lbl, pm in (self.speed_presets or DEFAULT_SPEED_PRESETS)
@@ -687,7 +693,8 @@ class MotionEngine:
     def __init__(self, client=None, start_lat: float = DEFAULT_START_LAT, start_lon: float = DEFAULT_START_LON,
                  tick_interval_s: float = 0.25, jitter_ratio: float = 0.12,
                  face_action: str = "pause", feeder=None, logger=None,
-                 clock=None, rng=None, speed_ramp_rate: float = DEFAULT_SPEED_RAMP_RATE):
+                 clock=None, rng=None, speed_ramp_rate: float = DEFAULT_SPEED_RAMP_RATE,
+                 route_sway_m: float = DEFAULT_ROUTE_SWAY_M):
         self.client = client
         self.lat = float(start_lat)
         self.lon = float(start_lon)
@@ -696,6 +703,7 @@ class MotionEngine:
         self.tick_interval_s = max(0.10, min(1.0, float(tick_interval_s)))
         self.jitter_ratio = max(0.0, min(0.35, float(jitter_ratio)))
         self.speed_ramp_rate = max(0.0, min(2.0, float(speed_ramp_rate)))
+        self.route_sway_m = max(0.0, min(MAX_ROUTE_SWAY_M, float(route_sway_m)))
         self.face_action = face_action if face_action in ("pause", "slow") else "pause"
         self.log = logger or (lambda _s: None)
         self._clock = clock or time
@@ -720,6 +728,10 @@ class MotionEngine:
         self._route_dist = 0.0
         self._route_run_m = 0.0
         self._route_target_m: float | None = None
+        self._route_sway_n = 0.0
+        self._route_sway_e = 0.0
+        self._route_sway_target_m = 0.0
+        self._route_sway_retarget_m = 0.0
 
         self._feeder = feeder
         self._feeder_started = False
@@ -887,6 +899,11 @@ class MotionEngine:
             self._route = route
             self._route_target_m = float(target_km) * 1000.0 if (target_km and target_km > 0) else None
             self._route_run_m = 0.0
+            self._route_sway_n = 0.0
+            self._route_sway_e = 0.0
+            amp = max(0.0, min(MAX_ROUTE_SWAY_M, float(self.route_sway_m)))
+            self._route_sway_target_m = self._rng.uniform(-0.85 * amp, 0.85 * amp) if amp > 0.0 else 0.0
+            self._route_sway_retarget_m = self._rng.uniform(25.0, 60.0)
             if snap_to_start or self._route_dist <= 0.0:
                 self._route_dist = 0.0
                 lat, lon = route.position_at(0.0)
@@ -895,10 +912,12 @@ class MotionEngine:
                 self._base_speed_ms = self.target_speed_ms
             self.mode = "route"
             self._last_tick = self._clock.monotonic()
-            self.log("开始沿路线自动巡航（单圈 %.1f m，目标速度 %.2f m/s · %s）" % (
+            sway_desc = ("，左右随机晃动 ±%.1fm" % amp) if (self.natural_sway and amp > 0.0) else "，贴线巡航"
+            self.log("开始沿路线自动巡航（单圈 %.1f m，目标速度 %.2f m/s · %s%s）" % (
                 getattr(route, "lap_length_m", route.length),
                 self.target_speed_ms,
                 speed_to_pace_str(self.target_speed_ms),
+                sway_desc,
             ))
 
     def stop_motion(self, quiet: bool = False, cancel_event=None) -> None:
@@ -955,6 +974,43 @@ class MotionEngine:
             return bearing
         self._sway_noise = self._sway_noise * 0.80 + self._rng.uniform(-1.0, 1.0) * 0.20
         return (bearing + self._sway_noise * 2.5) % 360.0
+
+    def _step_route_sway(self, bearing_deg: float, dist_m: float, dt: float) -> tuple[float, float]:
+        """沿路线巡航时的 2D 平滑横向随机偏移（北/东米数），兼顾拐弯平滑与多圈自然错开。"""
+        amp = max(0.0, min(MAX_ROUTE_SWAY_M, float(self.route_sway_m)))
+        if not self.natural_sway or amp <= 0.0:
+            target_n = 0.0
+            target_e = 0.0
+        else:
+            self._route_sway_retarget_m -= dist_m
+            if self._route_sway_retarget_m <= 0.0:
+                self._route_sway_target_m = self._rng.uniform(-amp, amp)
+                self._route_sway_retarget_m = self._rng.uniform(30.0, 85.0)
+            self._sway_noise = self._sway_noise * 0.85 + self._rng.uniform(-1.0, 1.0) * 0.15
+            desired_lat = max(-amp, min(amp, self._route_sway_target_m + self._sway_noise * amp * 0.25))
+            perp_rad = math.radians((bearing_deg + 90.0) % 360.0)
+            target_n = math.cos(perp_rad) * desired_lat
+            target_e = math.sin(perp_rad) * desired_lat
+
+        dn = target_n - self._route_sway_n
+        de = target_e - self._route_sway_e
+        gap = math.hypot(dn, de)
+        if gap > 1e-6:
+            alpha = 1.0 - math.exp(-dt / 3.0)
+            max_step = min(0.45 * dt, 0.20 * dist_m + 0.06)
+            step_len = min(gap * alpha, max_step)
+            self._route_sway_n += dn / gap * step_len
+            self._route_sway_e += de / gap * step_len
+        if amp > 0.0:
+            mag = math.hypot(self._route_sway_n, self._route_sway_e)
+            if mag > amp:
+                scale = amp / mag
+                self._route_sway_n *= scale
+                self._route_sway_e *= scale
+        elif gap <= 1e-6:
+            self._route_sway_n = 0.0
+            self._route_sway_e = 0.0
+        return self._route_sway_n, self._route_sway_e
 
     def _append_trail(self, lat: float, lon: float) -> None:
         if not self.trail or haversine(self.trail[-1][0], self.trail[-1][1], lat, lon) >= 1.5:
@@ -1015,10 +1071,13 @@ class MotionEngine:
                 lap_len = float(getattr(self._route, "lap_length_m", self._route.length))
                 if next_dist >= total_len and lap_len > 0:
                     next_dist %= lap_len
-                lat, lon = self._route.position_at(next_dist)
+                base_lat, base_lon = self._route.position_at(next_dist)
+                bearing = float(self._route.bearing_at(next_dist))
+                sway_n, sway_e = self._step_route_sway(bearing, dist_m, dt)
+                lat, lon = offset_meters(base_lat, base_lon, sway_n, sway_e) if (sway_n or sway_e) else (base_lat, base_lon)
                 self._send_position(lat, lon)
                 self._route_dist = next_dist
-                self.bearing = float(self._route.bearing_at(self._route_dist))
+                self.bearing = bearing
                 self.lat, self.lon = lat, lon
                 self.current_speed_ms = v
                 self.moved_m += dist_m

@@ -287,6 +287,58 @@ class PreflightTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(any("比例异常" in warning for warning in result["warnings"]))
 
+    def test_preflight_catches_flat_accelerometer_and_passes_active_shake_pulse(self):
+        flat_dump = (
+            "3-axis Accelerometer: last 50 events\n"
+            + "\n".join(f"\t {i} (ts=100.{i}, wall=16:00:0{i}.000) 0.10, 9.80, 0.20," for i in range(1, 8))
+            + "\nActive sensors:\n"
+        )
+        pulse_dump = (
+            "3-axis Accelerometer: last 50 events\n"
+            "\t 1 (ts=100.1, wall=16:00:01.000) 0.10, 9.80, 0.20,\n"
+            "\t 2 (ts=100.2, wall=16:00:01.100) 15.00, 32.00, 12.00,\n"
+            "\t 3 (ts=100.3, wall=16:00:01.200) 8.00, 22.00, 5.00,\n"
+            "\t 4 (ts=100.4, wall=16:00:01.300) 0.10, 9.80, 0.20,\n"
+            "\t 5 (ts=100.5, wall=16:00:01.400) 0.10, 9.80, 0.20,\n"
+            "Active sensors:\n"
+        )
+        base = {
+            ("getprop", "ro.build.version.release"): "12",
+            ("getprop", "ro.build.version.sdk"): "31",
+            ("getprop", "ro.product.brand"): "example",
+            ("getprop", "ro.product.model"): "phone",
+            ("getprop", "ro.hardware"): "example",
+            ("settings", "get", "secure", "android_id"): "example",
+            ("dumpsys", "package", "com.lptiyu.tanke"): "versionName=4.3.1 versionCode=231",
+            ("wm", "size"): "Physical size: 1080x1920",
+            ("dumpsys", "input"): "SurfaceOrientation: 0",
+        }
+        # 1) 摇一摇后加速度计仍持续静止 ~9.80 -> 必须报错拦下
+        c_flat = Mock()
+        c_flat.adb_shell.side_effect = lambda *args: flat_dump if args == ("dumpsys", "sensorservice") else base.get(args, "")
+        c_flat.location_enabled.return_value = True
+        with patch.object(cr.time, "sleep"):
+            res_flat = cr.run_preflight_check(c_flat, vm_index=0, log=Mock())
+        self.assertFalse(res_flat["ok"])
+        self.assertFalse(res_flat["info"]["shake_accel_ok"])
+        self.assertTrue(any("未触发加速度计脉冲" in err for err in res_flat["errors"]))
+
+        # 2) 摇一摇后产生明显加速度计波峰 -> 通过
+        calls = {"n": 0}
+        def _sensor_side(*args):
+            if args == ("dumpsys", "sensorservice"):
+                calls["n"] += 1
+                return flat_dump if calls["n"] == 1 else pulse_dump
+            return base.get(args, "")
+        c_ok = Mock()
+        c_ok.adb_shell.side_effect = _sensor_side
+        c_ok.location_enabled.return_value = True
+        with patch.object(cr.time, "sleep"):
+            res_ok = cr.run_preflight_check(c_ok, vm_index=0, log=Mock())
+        self.assertTrue(res_ok["ok"])
+        self.assertTrue(res_ok["info"]["shake_accel_ok"])
+        self.assertGreater(res_ok["info"]["accel_peak_ms2"], 30.0)
+
 
 class ConfigTests(unittest.TestCase):
     def setUp(self):
@@ -515,6 +567,18 @@ class ProbingAndHoldTests(unittest.TestCase):
             ok = runner.go_to_checkpoint(RunState(1000, 360, 0, "", "5号公寓", 55.0, None, ""))
         self.assertTrue(ok)
         self.assertEqual(move_calls, [cr.APPROACH_SLICE_M])
+
+    def test_run_lock_isolates_different_vm_indices(self):
+        with tempfile.TemporaryDirectory() as td:
+            fh0 = cr._acquire_run_lock(vm_index=0, lock_dir=td)
+            fh1 = cr._acquire_run_lock(vm_index=1, lock_dir=td)
+            try:
+                if cr.sys.platform == "win32":
+                    with self.assertRaisesRegex(RuntimeError, "实例 #0"):
+                        cr._acquire_run_lock(vm_index=0, lock_dir=td)
+            finally:
+                fh0.close()
+                fh1.close()
 
 
 if __name__ == "__main__":

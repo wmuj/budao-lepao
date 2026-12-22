@@ -126,6 +126,68 @@ class MuMuTests(unittest.TestCase):
     def test_wgs84_outside_china_unchanged(self):
         self.assertEqual(wgs84_to_gcj02(-74.0, 40.7), (-74.0, 40.7))
 
+    def test_list_mumu_vms_parses_and_sorts_multi_instance_info(self):
+        manager = self.touch("nx_main/MuMuManager.exe")
+        payload = json.dumps({
+            "1": {"index": "1", "name": "MuMu安卓设备-1", "is_android_started": False, "android_version": "12.0"},
+            "0": {"index": "0", "name": "MuMu安卓设备", "is_android_started": True, "adb_port": 16384, "android_version": "12.0"},
+        })
+        with patch.object(mumu.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, payload, "")):
+            vms = mumu.list_mumu_vms(manager)
+        self.assertEqual([v["index"] for v in vms], [0, 1])
+        self.assertTrue(vms[0]["running"])
+        self.assertEqual(vms[0]["adb_port"], 16384)
+        self.assertFalse(vms[1]["running"])
+        self.assertIsNone(vms[1]["adb_port"])
+
+    def test_discover_mumu_honors_explicit_vm_index_for_gateway_port(self):
+        manager = self.touch("nx_main/MuMuManager.exe")
+        self.touch("nx_main/adb.exe")
+        for idx, port in ((0, 24576), (1, 24608)):
+            cfg = self.root / "vms" / f"MuMuPlayer-12.0-{idx}" / "configs" / "vm_config.json"
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg.write_text(json.dumps({"vm": {"nat": {"port_forward": {"gateway": {"host_port": port}}}}}), encoding="utf-8")
+        with patch.object(mumu, "_candidate_roots", return_value=[str(self.root)]), \
+                patch.object(mumu.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, '[{"index":0},{"index":1}]', "")):
+            self.assertEqual(mumu.discover_mumu(vm_index=0)["gateway_port"], 24576)
+            self.assertEqual(mumu.discover_mumu(vm_index=1)["gateway_port"], 24608)
+
+    def test_park_and_unpark_handle_high_dpi_offscreen_coordinates(self):
+        class FakeUser32:
+            def __init__(self):
+                self.pos = None
+                self.shown = None
+
+            def IsIconic(self, _hwnd):
+                return 0
+
+            def SetWindowPos(self, _hwnd, _after, x, y, _w, _h, _flags):
+                self.pos = (x, y)
+                return 1
+
+            def ShowWindow(self, _hwnd, cmd):
+                self.shown = cmd
+                return 1
+
+            def SetForegroundWindow(self, _hwnd):
+                return 1
+
+        u32 = FakeUser32()
+        with patch.object(mumu, "discover_mumu", return_value={}):
+            gw = mumu.MuMuGateway(gateway_port=24576, adb_path="adb", vm_index=0)
+        with patch.object(mumu.sys, "platform", "win32"), \
+                patch.object(gw, "_win", return_value=u32), \
+                patch.object(gw, "main_window_handle", return_value=0x1234), \
+                patch.object(gw, "_window_rect", return_value=(-21340, -21336, -20773, -20313)):
+            self.assertTrue(gw.is_window_parked())
+            gw.park_window()
+            # 150% DPI 下 -21340 已属于屏幕外，绝不能覆盖 _saved_rect
+            self.assertIsNone(gw._saved_rect)
+            gw._saved_rect = (-21340, -21336)
+            gw.unpark_window()
+            self.assertEqual(u32.pos, (120, 120))
+            self.assertEqual(u32.shown, 9)
+
 
 if __name__ == "__main__":
     unittest.main()

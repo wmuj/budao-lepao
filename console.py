@@ -58,7 +58,7 @@ from lepao.console_core import (  # noqa: E402
     vector_to_bearing_strength,
 )
 from lepao.geo import haversine, meters_per_degree  # noqa: E402
-from lepao.mumu import MuMuLocationClient, discover_mumu  # noqa: E402
+from lepao.mumu import MuMuLocationClient, discover_mumu, list_mumu_vms  # noqa: E402
 from screen_state import ScreenReader, read_screen_state  # noqa: E402
 
 
@@ -154,13 +154,19 @@ class LepaoConsoleApp:
     """步道乐跑三标签桌面控制台主窗体。"""
 
     def __init__(self, root: tk.Tk, config_path: str | Path = "config.json",
-                 offline: bool = False):
+                 offline: bool = False, vm_index: int | None = None):
         self.root = root
         self.config_path = Path(config_path).resolve()
-        self.extra_config_path = self.config_path.parent / "console_settings.json"
+        if self.config_path.name.lower() == "config.json":
+            self.extra_config_path = self.config_path.parent / "console_settings.json"
+        else:
+            self.extra_config_path = self.config_path.parent / ("console_settings_%s.json" % self.config_path.stem)
         self.offline = bool(offline)
 
-        self.settings = ConsoleSettings.load(self.config_path, self.extra_config_path)
+        load_extra = self.extra_config_path if self.extra_config_path.exists() else (self.config_path.parent / "console_settings.json")
+        self.settings = ConsoleSettings.load(self.config_path, load_extra)
+        if vm_index is not None:
+            self.settings.vm_index = max(0, int(vm_index))
         self.route_doc = RouteDocument()
         self.tile_cache = TileCache()
 
@@ -201,6 +207,7 @@ class LepaoConsoleApp:
             jitter_ratio=self.settings.jitter_ratio,
             face_action=self.settings.face_action,
             speed_ramp_rate=self.settings.speed_ramp_rate,
+            route_sway_m=self.settings.route_sway_m,
             logger=lambda msg: self._post_log(msg, route=True),
         )
         self.engine.set_speed(pace_min_to_speed(self.settings.pace), instant=True)
@@ -234,6 +241,8 @@ class LepaoConsoleApp:
         self._last_joy_state: tuple | None = None
         self._tile_tk_refs: list[ImageTk.PhotoImage] = []
         self._search_results: list[dict] = []
+        self._vm_choices: list[dict] = []
+        self._vm_label_to_index: dict[str, int] = {}
         self._syncing_speed = False
         self._closing = False
 
@@ -282,8 +291,12 @@ class LepaoConsoleApp:
         except Exception:
             pass
 
+    def _update_window_title(self) -> None:
+        tag = "#%d 离线" % self.settings.vm_index if self.offline else "#%d" % self.settings.vm_index
+        self.root.title("步道乐跑控制台 [%s] · 摇杆 / 路线 / 护航" % tag)
+
     def _setup_window(self) -> None:
-        self.root.title("步道乐跑控制台 · 摇杆 / 路线 / 护航")
+        self._update_window_title()
         self.root.geometry("1140x780")
         self.root.minsize(960, 640)
         self.root.configure(bg=BG_APP)
@@ -332,6 +345,27 @@ class LepaoConsoleApp:
             left, text="v2.2 Pro", bg=BG_HEADER_SUB, fg="#34D399",
             font=(FONT_UI, 8, "bold"), padx=7, pady=2,
         ).pack(side="left", padx=(10, 0), pady=14)
+
+        self.var_vm_pick = tk.StringVar(value="#%d" % self.settings.vm_index)
+        self.cmb_vm = ttk.Combobox(
+            left, textvariable=self.var_vm_pick, state="readonly", width=16,
+            font=(FONT_UI, 8),
+        )
+        self.cmb_vm.pack(side="left", padx=(10, 3), pady=13)
+        self.cmb_vm.bind("<<ComboboxSelected>>", self._on_vm_selected)
+        self.btn_refresh_vms = tk.Button(
+            left, text="⟳", command=self.refresh_vm_list_async,
+            bg=BG_HEADER_SUB, fg="#E2E8F0", activebackground="#475569", activeforeground="#FFFFFF",
+            relief="flat", bd=0, padx=6, pady=2, font=(FONT_UI, 9, "bold"), cursor="hand2",
+        )
+        self.btn_refresh_vms.pack(side="left", padx=(0, 3), pady=13)
+        self.btn_spawn_window = tk.Button(
+            left, text="+双开", command=self.open_sibling_console,
+            bg=BG_HEADER_SUB, fg="#34D399", activebackground="#475569", activeforeground="#FFFFFF",
+            relief="flat", bd=0, padx=7, pady=2, font=(FONT_UI, 8, "bold"), cursor="hand2",
+        )
+        self.btn_spawn_window.pack(side="left", pady=13)
+        self._sync_vm_combo_selection()
 
         right = tk.Frame(header, bg=BG_HEADER)
         right.pack(side="right", padx=14, fill="y")
@@ -821,10 +855,22 @@ class LepaoConsoleApp:
         )
         self.scale_route_speed.pack(fill="x", expand=True)
 
+        r_flags = tk.Frame(cfg_card, bg=BG_CARD)
+        r_flags.pack(fill="x", padx=12, pady=(0, 8))
         ttk.Checkbutton(
-            cfg_card, text="随机变速（同步摇杆页开关）",
+            r_flags, text="随机变速",
             variable=self.var_random_speed, command=self._on_motion_flags_changed,
-        ).pack(anchor="w", padx=12, pady=(0, 8))
+        ).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(
+            r_flags, text="路线晃动 ±",
+            variable=self.var_natural_sway, command=self._on_motion_flags_changed,
+        ).pack(side="left")
+        self.var_route_sway = tk.StringVar(value="%.1f" % self.settings.route_sway_m)
+        ent_sway = ttk.Entry(r_flags, textvariable=self.var_route_sway, width=4)
+        ent_sway.pack(side="left", padx=(2, 2))
+        ent_sway.bind("<FocusOut>", lambda _e: self._on_route_sway_changed())
+        ent_sway.bind("<Return>", lambda _e: self._on_route_sway_changed())
+        tk.Label(r_flags, text="m", bg=BG_CARD, fg=TEXT_SECONDARY).pack(side="left")
 
         # 操作按钮 2×4
         btn_card = self._make_card(right_pane, fill="x", pady=(0, 6))
@@ -1521,6 +1567,26 @@ class LepaoConsoleApp:
         self.engine.random_speed = bool(self.var_random_speed.get())
         self.engine.natural_sway = bool(self.var_natural_sway.get())
 
+    def _on_route_sway_changed(self, *, silent: bool = False) -> bool:
+        try:
+            val = float(self.var_route_sway.get().strip())
+            if not math.isfinite(val) or val < 0.0 or val > 8.0:
+                raise ValueError("路线晃动摆幅须在 0.0 ~ 8.0 米之间")
+        except ValueError:
+            self.var_route_sway.set("%.1f" % self.settings.route_sway_m)
+            if not silent:
+                messagebox.showwarning("提示", "路线左右晃动摆幅请输入 0 ~ 8 之间的数字（单位：米，0 为严格贴线）。")
+            return False
+        changed = abs(val - self.settings.route_sway_m) > 1e-4
+        self.settings.route_sway_m = round(val, 2)
+        self.engine.route_sway_m = self.settings.route_sway_m
+        self.var_route_sway.set("%.1f" % self.settings.route_sway_m)
+        if changed:
+            self.settings.save(self.config_path, self.extra_config_path)
+            if not silent:
+                self._post_log("路线左右晃动摆幅已更新为 ±%.1f m" % self.settings.route_sway_m, route=True)
+        return True
+
     def emergency_stop(self) -> None:
         self._cancel_auto_checkpoint()
         self._pressed_keys.clear()
@@ -1824,6 +1890,7 @@ class LepaoConsoleApp:
         )
 
     def start_route_cruise(self) -> None:
+        self._on_route_sway_changed(silent=True)
         try:
             target_km = float(self.var_route_km.get())
             if not math.isfinite(target_km) or target_km < 0:
@@ -1989,6 +2056,10 @@ class LepaoConsoleApp:
     def reload_config_form(self) -> None:
         self.settings = ConsoleSettings.load(self.config_path, self.extra_config_path)
         self._populate_config_form()
+        self._sync_vm_combo_selection()
+        self._update_window_title()
+        if hasattr(self, "var_route_sway"):
+            self.var_route_sway.set("%.1f" % self.settings.route_sway_m)
         self._post_log("已从磁盘重新加载配置：%s" % self.config_path)
 
     def save_config_form(self) -> None:
@@ -2013,6 +2084,7 @@ class LepaoConsoleApp:
             messagebox.showwarning("配置参数有误", str(exc))
             return
 
+        prev_vm_index = self.settings.vm_index
         self.settings.vm_index = vm_index
         self.settings.start_lat = start_lat
         self.settings.start_lon = start_lon
@@ -2039,7 +2111,11 @@ class LepaoConsoleApp:
         if self.client is not None:
             self.client.mumu_coord = self.settings.mumu_coord
             self.client.set_offset_meters(off_n, off_e, ref_lat=start_lat)
+        self._sync_vm_combo_selection()
+        self._update_window_title()
         self._post_log("✔ 配置已保存并热应用到引擎与模拟器：%s" % self.config_path, route=True)
+        if vm_index != prev_vm_index and not self.offline:
+            self.reconnect_async(force=True)
 
     def run_route_inspect(self) -> None:
         try:
@@ -2102,10 +2178,130 @@ class LepaoConsoleApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    # -------------------- MuMu 连接 / 窗口防抖 / OCR 后台监测 --------------------
+    # -------------------- MuMu 多实例切换 / 连接 / 窗口防抖 / OCR 后台监测 --------------------
 
-    def reconnect_async(self) -> None:
-        if self._closing or self._connecting:
+    @staticmethod
+    def _format_vm_label(vm: dict) -> str:
+        idx = int(vm["index"])
+        name = str(vm.get("name") or ("MuMu #%d" % idx)).strip()[:10]
+        tag = "运行中" if vm.get("running") else "未启动"
+        return "#%d %s [%s]" % (idx, name, tag)
+
+    def _sync_vm_combo_selection(self) -> None:
+        cur_idx = int(self.settings.vm_index)
+        labels: list[str] = []
+        mapping: dict[str, int] = {}
+        selected_label = None
+        for vm in self._vm_choices:
+            lbl = self._format_vm_label(vm)
+            labels.append(lbl)
+            mapping[lbl] = int(vm["index"])
+            if int(vm["index"]) == cur_idx:
+                selected_label = lbl
+        if selected_label is None:
+            selected_label = "#%d (当前配置)" % cur_idx
+            labels.insert(0, selected_label)
+            mapping[selected_label] = cur_idx
+        self._vm_label_to_index = mapping
+        self.cmb_vm.configure(values=labels)
+        self.var_vm_pick.set(selected_label)
+
+    def _apply_vm_list(self, vms: list[dict], *, announce: bool = False) -> None:
+        self._vm_choices = list(vms or [])
+        self._sync_vm_combo_selection()
+        if announce:
+            if self._vm_choices:
+                summary = "、".join(self._format_vm_label(v) for v in self._vm_choices)
+                self._post_log("已刷新 MuMu 实例列表：%s" % summary, route=True)
+            else:
+                self._post_log("未检测到 MuMu 多开实例（请确认已安装 MuMu 并在工具页配置目录）。", route=True)
+
+    def refresh_vm_list_async(self, *, announce: bool = True) -> None:
+        if self._closing:
+            return
+        self.btn_refresh_vms.configure(state="disabled")
+        mumu_dir = (self.settings.mumu_dir or "").strip()
+
+        def _worker():
+            try:
+                if mumu_dir:
+                    os.environ["MUMU_HOME"] = mumu_dir
+                vms = list_mumu_vms()
+            except Exception:
+                vms = []
+            self._ui_queue.put(("vm_list", (vms, announce)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_vm_selected(self, _event=None) -> None:
+        lbl = self.var_vm_pick.get()
+        idx = self._vm_label_to_index.get(lbl)
+        try:
+            self.root.focus_set()
+        except Exception:
+            pass
+        if idx is None:
+            return
+        self.switch_vm(idx)
+
+    def switch_vm(self, vm_index: int) -> None:
+        vm_index = int(vm_index)
+        if vm_index < 0:
+            return
+        prev_client = self.client
+        was_parked = self._window_parked
+        self._window_parked = False
+        self.btn_park.configure(text="隐藏窗口")
+        if was_parked and prev_client is not None:
+            threading.Thread(target=prev_client.unpark_window, daemon=True).start()
+
+        self.settings.vm_index = vm_index
+        if hasattr(self, "cfg_vars") and "vm_index" in self.cfg_vars:
+            self.cfg_vars["vm_index"].set(str(vm_index))
+        self.settings.save(self.config_path, self.extra_config_path)
+        self._sync_vm_combo_selection()
+        self._update_window_title()
+        self._post_log("已切换目标虚拟机为 MuMu 实例 #%d" % vm_index, route=True)
+        if not self.offline:
+            self.reconnect_async(force=True)
+
+    def _pick_sibling_vm_index(self) -> int:
+        cur = int(self.settings.vm_index)
+        others = [v for v in self._vm_choices if int(v["index"]) != cur]
+        running = [v for v in others if v.get("running")]
+        if running:
+            return int(running[0]["index"])
+        if others:
+            return int(others[0]["index"])
+        return 1 if cur == 0 else 0
+
+    def open_sibling_console(self, target_vm_index: int | None = None) -> Path | None:
+        """新开一个独立控制台进程连接另一台 MuMu 实例，互不干扰。"""
+        idx = self._pick_sibling_vm_index() if target_vm_index is None else max(0, int(target_vm_index))
+        target_cfg = self.config_path.parent / ("config_vm%d.json" % idx)
+        if not target_cfg.exists():
+            clone = ConsoleSettings.load(self.config_path, self.extra_config_path)
+            clone.vm_index = idx
+            clone_extra = self.config_path.parent / ("console_settings_%s.json" % target_cfg.stem)
+            clone.save(target_cfg, clone_extra)
+        script = Path(__file__).resolve()
+        cmd = [sys.executable, "-u", str(script), "--config", str(target_cfg), "--vm-index", str(idx)]
+        if self.offline:
+            cmd.append("--offline")
+        try:
+            subprocess.Popen(
+                cmd,
+                cwd=str(script.parent),
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+            self._post_log("已新开独立控制台窗口连接 MuMu 实例 #%d（配置：%s）" % (idx, target_cfg.name), route=True)
+            return target_cfg
+        except Exception as exc:
+            self._post_log("启动多开控制台失败：%s" % exc, route=True)
+            return None
+
+    def reconnect_async(self, *, force: bool = False) -> None:
+        if self._closing or (self._connecting and not force):
             return
         self._connecting = True
         self._connection_generation += 1
@@ -2122,18 +2318,21 @@ class LepaoConsoleApp:
             self.reader = None
         self.btn_reconnect.configure(state="disabled")
         self.offline = False
-        self._set_conn_badge("● 正在连接 MuMu #%d…" % self.settings.vm_index, "#FBBF24")
-        self._post_log("正在连接 MuMu 实例 #%d …" % self.settings.vm_index)
+        vm_idx = int(self.settings.vm_index)
+        self._sync_vm_combo_selection()
+        self._set_conn_badge("● 正在连接 MuMu #%d…" % vm_idx, "#FBBF24")
+        self._post_log("正在连接 MuMu 实例 #%d …" % vm_idx)
 
         def _worker():
             try:
                 if self.settings.mumu_dir:
                     os.environ["MUMU_HOME"] = self.settings.mumu_dir
-                os.environ["MUMU_VM_INDEX"] = str(self.settings.vm_index)
-                disc = discover_mumu()
+                os.environ["MUMU_VM_INDEX"] = str(vm_idx)
+                disc = discover_mumu(vm_index=vm_idx)
                 manager = disc.get("manager")
                 adb_bin = disc.get("adb")
-                vm_idx = self.settings.vm_index
+                vms = list_mumu_vms(manager) if manager else []
+                self._ui_queue.put(("vm_list", (vms, False)))
                 adb_host = "127.0.0.1"
                 adb_port = 16384 + vm_idx * 32
                 if manager and os.path.exists(manager):
@@ -2157,8 +2356,8 @@ class LepaoConsoleApp:
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
                 client = MuMuLocationClient(
-                    vm_index=vm_idx, manager_path=manager, adb_path=adb_bin,
-                    mumu_coord=self.settings.mumu_coord,
+                    vm_index=vm_idx, manager_path=manager, gateway_port=disc.get("gateway_port"),
+                    adb_path=adb_bin, mumu_coord=self.settings.mumu_coord,
                 )
                 if self.settings.offset_north != 0.0 or self.settings.offset_east != 0.0:
                     client.set_offset_meters(
@@ -2179,9 +2378,14 @@ class LepaoConsoleApp:
                     except Exception:
                         fix = None
                 if not adb_ok:
+                    running_others = [v for v in vms if v.get("running") and int(v["index"]) != vm_idx]
+                    hint = ""
+                    if running_others:
+                        names = "、".join("#%d(%s)" % (v["index"], v["name"]) for v in running_others)
+                        hint = "；检测到运行中的实例：%s，可在顶栏下拉框一键切换" % names
                     raise RuntimeError(
-                        "未检测到已启动的 MuMu 实例 #%d（%s），请先启动模拟器后再点击「重新连接」"
-                        % (vm_idx, serial)
+                        "未检测到已启动的 MuMu 实例 #%d（%s），请先启动模拟器后再点击「重新连接」%s"
+                        % (vm_idx, serial, hint)
                     )
                 serial = getattr(client, "_adb_serial", serial)
                 reader = ScreenReader(adb_path=adb_bin, serial=serial)
@@ -2206,6 +2410,13 @@ class LepaoConsoleApp:
             self._joy_map_center = (fix[0], fix[1])
             self._mark_map_dirty()
             self._mark_joy_map_dirty()
+        self._update_window_title()
+        try:
+            parked = bool(client.is_window_parked())
+        except Exception:
+            parked = False
+        self._window_parked = parked
+        self.btn_park.configure(text="还原窗口" if parked else "隐藏窗口")
         self._set_conn_badge("● ADB/MuMu 已连接 (#%d)" % self.settings.vm_index, "#34D399")
         self._post_log("✔ 已连接 MuMu #%d (%s)%s" % (
             self.settings.vm_index, serial,
@@ -2219,11 +2430,16 @@ class LepaoConsoleApp:
         if self.client is None:
             self._post_log("未连接 MuMu 模拟器，无法隐藏/还原窗口。")
             return
+        client = self.client
         want_park = not self._window_parked
 
         def _worker():
-            ok = self.client.park_window() if want_park else self.client.unpark_window()
-            self._ui_queue.put(("park_done", (want_park, ok)))
+            # 若窗口实际已卡在屏幕外（例如最小化期间被 shake 弹起停在 -21333），优先还原回桌面
+            actual_want_park = want_park
+            if actual_want_park and client.is_window_parked():
+                actual_want_park = False
+            ok = client.park_window() if actual_want_park else client.unpark_window()
+            self._ui_queue.put(("park_done", (actual_want_park, ok)))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2684,6 +2900,10 @@ class LepaoConsoleApp:
                 if payload is self._auto_cp_cancel:
                     self.btn_auto_cp.configure(text="🧭 自动寻当前打卡点", bg=ACCENT_BLUE)
                     self._draw_joystick()
+            elif kind == "vm_list":
+                vms, announce = payload
+                self.btn_refresh_vms.configure(state="normal")
+                self._apply_vm_list(vms, announce=announce)
 
     def _ui_tick(self) -> None:
         if self._closing:
@@ -2821,6 +3041,7 @@ class LepaoConsoleApp:
 def build_cli_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="步道乐跑桌面控制台（摇杆 / 路线 / 工具）")
     ap.add_argument("--config", default="config.json", help="配置文件路径（默认 config.json，与 campus_run.py 共享）")
+    ap.add_argument("--vm-index", type=int, default=None, help="覆盖目标 MuMu 多开实例编号（便于双开独立窗口）")
     ap.add_argument("--offline", action="store_true", help="离线启动（不自动连接 MuMu/ADB，便于画路线与预览）")
     ap.add_argument("--smoke-test", action="store_true", help="自动化冒烟测试：初始化完整界面后立即安全退出")
     return ap
@@ -2830,7 +3051,10 @@ def main(argv=None) -> int:
     args = build_cli_parser().parse_args(argv)
     _enable_high_dpi()
     root = tk.Tk()
-    app = LepaoConsoleApp(root, config_path=args.config, offline=(args.offline or args.smoke_test))
+    app = LepaoConsoleApp(
+        root, config_path=args.config, offline=(args.offline or args.smoke_test),
+        vm_index=args.vm_index,
+    )
     if args.smoke_test:
         root.update_idletasks()
         root.update()

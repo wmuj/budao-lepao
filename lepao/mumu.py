@@ -199,9 +199,9 @@ def _find_first(*patterns):
     return None
 
 
-def discover_mumu():
+def discover_mumu(vm_index=None):
     """自动定位 MuMu 安装、adb、MuMuManager、网关端口。"""
-    selected_index = int(os.environ.get("MUMU_VM_INDEX", "0"))
+    selected_index = int(vm_index if vm_index is not None else os.environ.get("MUMU_VM_INDEX", "0"))
     info = {"root": None, "manager": None, "adb": None, "gateway_port": None, "vm_index": selected_index, "vms": []}
 
     roots = _candidate_roots()
@@ -261,6 +261,60 @@ def discover_mumu():
     return info
 
 
+def list_mumu_vms(manager_path=None):
+    """枚举当前机器上所有 MuMu 多开实例及运行状态，按编号升序返回。"""
+    mgr = manager_path
+    if not mgr:
+        mgr = discover_mumu().get("manager")
+    if not mgr or not os.path.exists(mgr):
+        return []
+    try:
+        out = subprocess.run(
+            [mgr, "info", "-v", "all"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        raw = (out.stdout or "").strip()
+        if not raw:
+            return []
+        data = json.loads(raw)
+    except Exception:
+        return []
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        items = [data] if "index" in data else list(data.values())
+    else:
+        items = []
+    vms = []
+    for item in items:
+        if not isinstance(item, dict) or item.get("index") is None:
+            continue
+        try:
+            idx = int(item["index"])
+        except (TypeError, ValueError):
+            continue
+        adb_port = item.get("adb_port")
+        try:
+            adb_port = int(adb_port) if adb_port else None
+        except (TypeError, ValueError):
+            adb_port = None
+        running = bool(
+            item.get("is_android_started")
+            or item.get("player_state") == "start_finished"
+            or adb_port
+        )
+        vms.append({
+            "index": idx,
+            "name": str(item.get("name") or ("MuMu #%d" % idx)),
+            "running": running,
+            "android_version": str(item.get("android_version") or ""),
+            "adb_port": adb_port,
+        })
+    vms.sort(key=lambda x: x["index"])
+    return vms
+
+
 def find_adb(roots):
     """按优先级查找 adb：环境变量 ADB_PATH → MuMu 目录（新版 nx_main / 经典版 shell / nx_device）→ 系统 PATH。"""
     env_adb = os.environ.get("ADB_PATH")
@@ -291,7 +345,7 @@ class MuMuGateway:
         self.address = address
         self._disc = None
         if gateway_port is None or manager_path is None or adb_path is None or vm_index is None:
-            self._disc = discover_mumu()
+            self._disc = discover_mumu(vm_index=vm_index) if vm_index is not None else discover_mumu()
         self.gateway_port = gateway_port or (self._disc or {}).get("gateway_port") or DEFAULT_GATEWAY_PORT
         self.manager_path = manager_path or (self._disc or {}).get("manager")
         self.adb_path = adb_path or (self._disc or {}).get("adb")
@@ -380,6 +434,9 @@ class MuMuGateway:
             return False
 
     # ---------- 窗口"后台化"：移到屏幕外 ----------
+    # Windows 高 DPI（如 150% 缩放）下，-32000 逻辑坐标会映射成约 -21333，
+    # 阈值取 -10000 可兼容 100%~250% 缩放并识别被最小化后又被 shake 弹起卡在屏幕外的窗口。
+    PARKED_COORD_THRESHOLD = -10000
     _saved_rect = None
 
     def _win(self):
@@ -388,6 +445,37 @@ class MuMuGateway:
             return ctypes.windll.user32
         except Exception:
             return None
+
+    def _window_rect(self, u32, hwnd):
+        import ctypes
+
+        class RECT(ctypes.Structure):
+            _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                        ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+        rc = RECT()
+        if not u32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rc)):
+            return None
+        return (rc.left, rc.top, rc.right, rc.bottom)
+
+    def is_window_parked(self):
+        """判断 MuMu 窗口当前是否位于屏幕外（含最小化后被 shake 卡在屏幕外的情况）。"""
+        if sys.platform != "win32":
+            return False
+        u32 = self._win()
+        hwnd = self.main_window_handle()
+        if not u32 or not hwnd:
+            return False
+        try:
+            import ctypes
+            if u32.IsIconic(ctypes.c_void_p(hwnd)):
+                return False
+            rect = self._window_rect(u32, hwnd)
+            if not rect:
+                return False
+            return rect[0] <= self.PARKED_COORD_THRESHOLD or rect[1] <= self.PARKED_COORD_THRESHOLD
+        except Exception:
+            return False
 
     def park_window(self):
         """把 MuMu 窗口挪到屏幕外。
@@ -404,16 +492,11 @@ class MuMuGateway:
             return False
         try:
             import ctypes
-
-            class RECT(ctypes.Structure):
-                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
-                            ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
-
-            rc = RECT()
-            u32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rc))
-            # 已经不在屏幕内时不要覆盖已保存的位置，否则"显示"会失效
-            if rc.left > -30000 and rc.top > -30000:
-                self._saved_rect = (rc.left, rc.top)
+            rect = self._window_rect(u32, hwnd)
+            is_min = bool(u32.IsIconic(ctypes.c_void_p(hwnd)))
+            # 已经不在屏幕内或处于最小化时不要覆盖已保存的位置，否则"还原"会失效
+            if rect and not is_min and rect[0] > self.PARKED_COORD_THRESHOLD and rect[1] > self.PARKED_COORD_THRESHOLD:
+                self._saved_rect = (rect[0], rect[1])
             SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE = 0x0001, 0x0004, 0x0010
             u32.SetWindowPos(ctypes.c_void_p(hwnd), None, -32000, -32000, 0, 0,
                              SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
@@ -422,7 +505,7 @@ class MuMuGateway:
             return False
 
     def unpark_window(self):
-        """把 MuMu 窗口挪回原位。"""
+        """把 MuMu 窗口挪回原位并恢复可见。"""
         if sys.platform != "win32":
             return False
         u32 = self._win()
@@ -431,12 +514,18 @@ class MuMuGateway:
             return False
         try:
             import ctypes
-            SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE = 0x0001, 0x0004, 0x0010
+            SW_RESTORE = 9
+            SWP_NOSIZE, SWP_NOZORDER = 0x0001, 0x0004
             x, y = self._saved_rect or (120, 120)
-            if x <= -30000 or y <= -30000:
+            if x <= self.PARKED_COORD_THRESHOLD or y <= self.PARKED_COORD_THRESHOLD:
                 x, y = 120, 120
+            u32.ShowWindow(ctypes.c_void_p(hwnd), SW_RESTORE)
             u32.SetWindowPos(ctypes.c_void_p(hwnd), None, x, y, 0, 0,
-                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+                             SWP_NOSIZE | SWP_NOZORDER)
+            try:
+                u32.SetForegroundWindow(ctypes.c_void_p(hwnd))
+            except Exception:
+                pass
             self._saved_rect = None
             return True
         except Exception:
