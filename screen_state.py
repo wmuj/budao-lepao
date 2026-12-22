@@ -258,6 +258,8 @@ class ScreenReader:
         self._last_punched = None
         self._pending_punched = None
         self._pending_punched_streak = 0
+        self._reset_candidate = None
+        self._reset_streak = 0
 
     def shot(self) -> Image.Image:
         out = subprocess.run([self.adb, "-s", self.serial, "exec-out", "screencap", "-p"],
@@ -373,10 +375,37 @@ class ScreenReader:
                 -10.01 <= distance_m - self._last_dist_m <= max(60.0, 5.5 * dt + 30.0)
                 and -1 <= elapsed_s - self._last_elapsed_s <= max(10.0, dt + 5.0)
             )
+            if not self.stats_valid and distance_m < self._last_dist_m - 50.0 and elapsed_s < self._last_elapsed_s - 15:
+                # 若上一趟结束并迅速开了新一趟（未能捕获中间的首页画面），
+                # 连续 3 帧计时单调递增的新局读数会自动确认切换新会话，避免永久锁死停摇。
+                if self._reset_candidate is not None:
+                    prev_d, prev_e = self._reset_candidate
+                    if -10.01 <= distance_m - prev_d <= 60.0 and 0 < elapsed_s - prev_e <= 15:
+                        self._reset_streak += 1
+                    else:
+                        self._reset_streak = 1
+                else:
+                    self._reset_streak = 1
+                self._reset_candidate = (distance_m, elapsed_s)
+                if self._reset_streak >= 3:
+                    self._last_dist_m = distance_m
+                    self._last_elapsed_s = elapsed_s
+                    self._last_valid_at = now
+                    self._last_punched = None
+                    self._pending_punched = None
+                    self._pending_punched_streak = 0
+                    self._reset_candidate = None
+                    self._reset_streak = 0
+                    self.stats_valid = True
+            else:
+                self._reset_candidate = None
+                self._reset_streak = 0
         if self.stats_valid:
             self._last_dist_m = max(self._last_dist_m, distance_m)
             self._last_elapsed_s = max(self._last_elapsed_s, elapsed_s)
             self._last_valid_at = now
+            self._reset_candidate = None
+            self._reset_streak = 0
         return self._last_dist_m, self._last_elapsed_s
 
     @staticmethod

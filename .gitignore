@@ -55,7 +55,9 @@ afternoon_run_*.log
 campus.osm
 .env
 config.json
+config_vm*.json
 console_settings.json
+console_settings_*.json
 /docs/verification_20261205/
 yunyundong_config.json
 
